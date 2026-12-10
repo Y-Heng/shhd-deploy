@@ -7,6 +7,7 @@ import { api } from '../api'
 import type { AppConfig } from '../types'
 import HelpView from './HelpView.vue'
 import { useAppearance } from '../composables/useAppearance'
+import AboutCard from '../components/AboutCard.vue'
 
 const { appearanceMode, setAppearance } = useAppearance()
 
@@ -187,6 +188,8 @@ async function copyRecentLogs() {
         <HelpView embedded />
       </div>
     </el-dialog>
+
+    <AboutCard />
 
     <el-card class="appearance-card" shadow="never">
       <template #header>

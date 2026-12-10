@@ -6,6 +6,13 @@
   "permissions": [
     "core:default",
     "dialog:default",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://github.com/Y-Heng/shhd-deploy/releases" },
+        { "url": "https://github.com/Y-Heng/shhd-deploy/releases/tag/v*" }
+      ]
+    },
     "core:webview:allow-create-webview-window",
     "core:window:allow-close",
     "core:window:allow-destroy",
