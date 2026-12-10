@@ -95,6 +95,20 @@ npm run tauri build  # 打包生成安装程序
 - Windows 产物：`src-tauri\target\release\bundle\nsis\*.exe`
 - macOS 产物：`src-tauri/target/release/bundle/dmg/*.dmg`（Apple 限制，macOS 包只能在 Mac 上构建）
 
+### GitHub Releases 与应用内更新
+
+在「设置」中可手动检查更新。开启「自动下载更新」后，应用启动时会检查并下载，退出应用安装前仍需确认。`v0.1.1` 及更早版本需先手动安装新版。未提供当前平台安装包时，请到发布页查看可用下载。
+
+发布时将原更新签名私钥的**路径**设置为 `TAURI_SIGNING_PRIVATE_KEY`（有密码时同时设置 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`），再执行 `npm run build:release -- -- --locked`。私钥不能提交到 Git，且后续发布必须沿用同一把私钥。
+
+在 GitHub 创建对应的 `v<版本号>` Release 草稿，上传安装包、签名和下列命令生成的 `latest.json`；全部上传后，再将该 Release 公开并设为最新发布：
+
+```powershell
+npm run update:manifest -- windows-x86_64 src-tauri/target/release/bundle/nsis/KurumiDeploy_<版本号>_x64-setup.exe
+```
+
+同一版本发布多个平台时，一次传入多组「平台 安装包路径」。macOS 的更新包是签名的 `.app.tar.gz`，不是 `.dmg`。
+
 ### macOS 补充说明
 
 - 一键远程桌面需要先从 App Store 安装 **Windows App**（原 Microsoft Remote Desktop），工具会生成 `.rdp` 文件自动调起它。

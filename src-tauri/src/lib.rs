@@ -958,6 +958,12 @@ pub fn run() {
             sysinfo: Arc::new(SysinfoManager::default()),
         })
         .setup(|app| {
+            #[cfg(desktop)]
+            {
+                app.handle().plugin(tauri_plugin_process::init())?;
+                app.handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())?;
+            }
             let app_handle = app.handle().clone();
             let state: State<AppState> = app.state();
             let config_arc = state.config.clone();

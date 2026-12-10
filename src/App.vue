@@ -20,6 +20,7 @@ import SettingsView from "./views/SettingsView.vue";
 import { bus, OPEN_SSH_EVENT } from "./bus";
 import { sharedDeployTasks, type DeployTask } from "./composables/useTask";
 import { sftpTransfer } from "./composables/useSftpTransfer";
+import { autoDownloadUpdate, checkForUpdate } from "./composables/useAppUpdater";
 
 const menus = [
   { key: "servers", label: "服务器", icon: Platform, component: ServersView },
@@ -76,6 +77,7 @@ function floatStatus(task: DeployTask) {
 onMounted(() => {
   bus.on(OPEN_SSH_EVENT, onOpenSsh);
   sftpTransfer.ensureReady();
+  if (autoDownloadUpdate.value) void checkForUpdate(false);
 });
 onUnmounted(() => bus.off(OPEN_SSH_EVENT, onOpenSsh));
 </script>
