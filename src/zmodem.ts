@@ -71,6 +71,17 @@ const CHUNK = 8 * 1024;
 const RECEIVE_WINDOW = 32 * 1024;
 const MAX_FILE = 0xffffffff;
 const SIGNATURE = [42, 42, 24, 66, 48]; // **<ZDLE>B0
+const CAN = 0x18;
+const BACKSPACE = 0x08;
+// A streaming sender can consume the first CAN before it enters its header parser.
+const CANCEL_SEQUENCE = [...Array<number>(8).fill(CAN), ...Array<number>(10).fill(BACKSPACE)];
+// lrzsz can flush an empty ZCRCE packet after its CAN reply (CRC16 or CRC32).
+const CANCEL_TRAILERS = [
+  [CAN, 0x68, 0xed, 0xae],
+  [CAN, 0x68, 0xe7, 0x06, 0x6b, CAN, 0xd1],
+  [CAN, 0x68, 0xe7, CAN, 0x46, 0x6b, CAN, 0xd1],
+];
+const CANCEL_TIMEOUT = 10_000;
 
 interface Download {
   file: Resource;
@@ -87,6 +98,8 @@ interface Active {
   stop: AbortController;
   output: number[][];
   sending: Promise<void>;
+  offer?: Offer;
+  cancelTimer?: number;
   receive?: Download;
   progress: ZmodemProgress;
   progressAt: number;
@@ -141,10 +154,17 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
 }): ZmodemSessionController {
   let active: Active | undefined;
   let pendingHeader: number[] = [];
+  let draining: { cans: number; timer: number } | undefined;
+  let cancelTail: number[] | undefined;
   let disposed = false;
 
   const message = (text: string) => terminal.write(`\r\n[ZMODEM] ${text}\r\n`);
   const closeFile = (file: Resource) => file.close().catch(console.error);
+
+  const closeOnCancelTimeout = () => window.setTimeout(() => {
+    message('远端未完成传输收尾，正在关闭 SSH 会话，请重新连接');
+    void api.terminalClose(sessionId).catch(console.error);
+  }, CANCEL_TIMEOUT);
 
   function update(run: Active, patch: Partial<ZmodemProgress>, immediate = true) {
     if (active !== run) return;
@@ -183,9 +203,12 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
     const packets = run.output.splice(0);
     if (packets.length) {
       run.sending = run.sending.then(async () => {
-        for (const packet of packets) await api.terminalWriteRaw(sessionId, packet);
+        for (const packet of packets) {
+          if (run.stop.signal.aborted) break;
+          await api.terminalWriteRaw(sessionId, packet);
+        }
       });
-      void run.sending.catch((error) => finish(run, `传输失败：${String(error)}`));
+      void run.sending.catch((error) => finish(run, `传输失败：${String(error)}`, true));
     }
     return run.sending;
   }
@@ -194,15 +217,27 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
     if (active !== run) return;
     active = undefined;
     clearInterval(run.rateTimer);
+    clearTimeout(run.cancelTimer);
     run.stop.abort();
     if (run.receive) void closeFile(run.receive.file);
     if (abort && !run.session.has_ended()) {
+      if (!disposed) {
+        // Already-buffered SSH output is still protocol data until the peer sends CAN.
+        draining = { cans: 0, timer: closeOnCancelTimeout() };
+      }
       run.output.length = 0;
+      run.session.set_sender(() => {
+        // Send CAN after any write already in flight, not after the remaining file data.
+        const sendCancel = () => api.terminalWriteRaw(sessionId, CANCEL_SEQUENCE);
+        void run.sending.then(sendCancel, sendCancel).catch(console.error);
+      });
       run.session.abort();
-      void flush(run);
+    } else if (run.session.aborted()) {
+      // The protocol parser already consumed the first five CAN bytes.
+      cancelTail = [];
     }
     if (text && !disposed) message(text);
-    terminal.options.disableStdin = false;
+    terminal.options.disableStdin = !!draining;
     onProgress(null);
   }
 
@@ -271,11 +306,19 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
   }
 
   async function accept(run: Active, offer: Offer) {
+    // Once cancelled, skip this and any remaining files until the sender's ZFIN.
+    if (run.cancelTimer !== undefined) {
+      offer.skip();
+      await flush(run);
+      return;
+    }
+    run.offer = offer;
     const details = offer.get_details();
     const name = basename(details.name ?? '') || 'download.bin';
     const total = details.size ?? null;
     if (total !== null && (!Number.isInteger(total) || total < 0 || total > MAX_FILE)) {
       message(`跳过 ${name}：ZMODEM 仅支持小于 4 GiB 的文件，请使用 SFTP`);
+      run.offer = undefined;
       offer.skip();
       await flush(run);
       return;
@@ -283,9 +326,12 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
     update(run, { name, bytes: 0, total, status: '选择保存位置' });
     await api.restoreMouseCursor().catch(() => {});
     run.stop.signal.throwIfAborted();
+    if (run.cancelTimer !== undefined) return;
     const path = await saveDialog({ title: `保存文件：${name}`, defaultPath: name });
     run.stop.signal.throwIfAborted();
+    if (run.cancelTimer !== undefined) return;
     if (!path) {
+      run.offer = undefined;
       message(`已跳过：${name}`);
       update(run, { name: '', bytes: 0, total: null, status: '等待文件' });
       offer.skip();
@@ -293,11 +339,12 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
       return;
     }
     const file = new Resource(await api.zmodemOpenDownload(path));
-    if (run.stop.signal.aborted) return closeFile(file);
+    if (run.stop.signal.aborted || run.cancelTimer !== undefined) return closeFile(file);
     const download: Download = { file, name, total, received: 0, written: 0, packets: [], complete: false };
     run.receive = download;
-    offer.on('complete', () => { download.complete = true; });
+    offer.on('complete', () => { run.offer = undefined; download.complete = true; });
     void offer.accept({ on_input: (bytes) => {
+      if (run.cancelTimer !== undefined) return;
       download.received += bytes.length;
       if (download.received > (total ?? MAX_FILE)) throw new Error('接收数据超过文件大小');
       if (bytes.length) download.packets.push(bytes);
@@ -315,7 +362,9 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
     active = run;
     terminal.options.disableStdin = true;
     update(run, {});
-    session.on('garbage', (bytes) => terminal.write(Uint8Array.from(bytes)));
+    session.on('garbage', (bytes) => {
+      if (run.cancelTimer === undefined) terminal.write(Uint8Array.from(bytes));
+    });
     session.set_sender((bytes) => {
       run.output.push(bytes);
       // Library keepalives and upload offer continuations can run outside consume().
@@ -333,10 +382,20 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
     }
   }
 
+  async function failInput(run: Active, error: unknown, operation: string, remaining: Uint8Array) {
+    const peerAborted = run.session.aborted() && active === run;
+    finish(run, peerAborted ? '远端已中止传输' : `${operation}失败：${String(error)}`, true);
+    if (peerAborted) await consume(Uint8Array.from(run.session._input_buffer));
+    await consume(remaining);
+  }
+
   async function receive(run: Active, bytes: Uint8Array) {
+    let at = 0;
     try {
-      for (let at = 0; at < bytes.length && active === run; at += CHUNK) {
-        run.session.consume(Array.from(bytes.subarray(at, at + CHUNK)));
+      while (at < bytes.length && active === run) {
+        const chunk = bytes.subarray(at, at + CHUNK);
+        at += chunk.length;
+        run.session.consume(Array.from(chunk));
         if (run.session._input_buffer.length > RECEIVE_WINDOW * 2) throw new Error('ZMODEM 数据帧过大');
         const download = run.receive;
         if (download) {
@@ -346,9 +405,9 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
             await api.zmodemWriteChunk(download.file.rid, data);
             run.stop.signal.throwIfAborted();
             download.written += data.length;
-            update(run, { bytes: download.written }, false);
+            if (run.receive === download) update(run, { bytes: download.written }, false);
           }
-          if (download.complete) {
+          if (download.complete && run.receive === download) {
             if (download.total !== null && download.written !== download.total) throw new Error('文件大小不一致');
             await api.zmodemCommitDownload(download.file.rid);
             run.receive = undefined;
@@ -358,30 +417,63 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
           }
         }
         await flush(run); // ACK / ZRINIT only after bytes are written / the file is saved.
-        if (run.session.has_ended()) {
+        if (run.session.has_ended() && !run.session.aborted()) {
           const trailing = run.session.get_trailing_bytes();
-          finish(run);
+          finish(run, run.cancelTimer !== undefined ? '已取消传输' : undefined);
           if (trailing.length) terminal.write(Uint8Array.from(trailing));
-          await consume(bytes.subarray(at + CHUNK));
+          return consume(bytes.subarray(at));
         }
       }
     } catch (error) {
-      finish(run, run.session.aborted() ? '远端已中止传输' : `接收失败：${String(error)}`, true);
+      return failInput(run, error, '接收', bytes.subarray(at));
     }
+    await consume(bytes.subarray(at));
   }
 
   async function consume(bytes: Uint8Array): Promise<void> {
     if (disposed || !bytes.length) return;
+    let at = 0;
+    if (draining) {
+      for (; at < bytes.length; at++) {
+        draining.cans = bytes[at] === CAN ? draining.cans + 1 : 0;
+        if (draining.cans < 5) continue;
+        clearTimeout(draining.timer);
+        draining = undefined;
+        // Include the last CAN: it may already be the prefix of a trailing packet.
+        cancelTail = [CAN];
+        terminal.options.disableStdin = false;
+        at++;
+        break;
+      }
+    }
+    if (cancelTail) {
+      const tail = cancelTail;
+      for (; at < bytes.length; at++) {
+        const byte = bytes[at];
+        if (tail.length === 1 && byte !== 0x68) tail.length = 0;
+        if (!tail.length && (byte === BACKSPACE || byte === 0x11)) continue;
+        const trailer = CANCEL_TRAILERS.find((packet) => packet[tail.length] === byte && tail.every((value, i) => value === packet[i]));
+        if (!trailer) {
+          cancelTail = undefined;
+          break;
+        }
+        tail.push(byte);
+        if (trailer.length === tail.length) tail.length = 0;
+      }
+    }
+    if (at === bytes.length) return;
     const run = active;
-    if (run?.session.type === 'receive') return receive(run, bytes);
+    if (run?.session.type === 'receive') return receive(run, bytes.subarray(at));
     if (run) {
       try {
-        for (let at = 0; at < bytes.length && !run.session.has_ended(); at += CHUNK) {
-          run.session.consume(Array.from(bytes.subarray(at, at + CHUNK)));
+        while (at < bytes.length && !run.session.has_ended()) {
+          const chunk = bytes.subarray(at, at + CHUNK);
+          at += chunk.length;
+          run.session.consume(Array.from(chunk));
           if (run.session._input_buffer.length > RECEIVE_WINDOW * 2) throw new Error('ZMODEM 响应过大');
         }
       } catch (error) {
-        finish(run, run.session.aborted() ? '远端已中止传输' : `上传失败：${String(error)}`, true);
+        return failInput(run, error, '上传', bytes.subarray(at));
       }
       return;
     }
@@ -389,7 +481,7 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
     // Keep only a possible partial signature/header between SSH events. Don't send
     // the handshake to xterm or depend on the SSH event ending at the header boundary.
     const text: number[] = [];
-    for (let at = 0; at < bytes.length; at++) {
+    for (; at < bytes.length; at++) {
       pendingHeader.push(bytes[at]);
       while (pendingHeader.length && !SIGNATURE.every((byte, i) => i >= pendingHeader.length || pendingHeader[i] === byte)) {
         text.push(pendingHeader.shift()!);
@@ -417,13 +509,38 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
 
   return {
     consume,
-    isTransferring: () => !!active,
+    isTransferring: () => !!active || !!draining,
     cancel: () => {
-      if (active) finish(active, '已取消传输', true);
+      if (!active) return;
+      const run = active;
+      if (run.session.type === 'receive' && !run.session.has_ended()) {
+        if (run.cancelTimer !== undefined) return;
+        run.cancelTimer = closeOnCancelTimeout();
+        update(run, { status: '正在取消传输' });
+        if (run.receive) {
+          void closeFile(run.receive.file);
+          run.receive = undefined;
+        }
+        try {
+          run.offer?.skip();
+          run.offer = undefined;
+          void flush(run);
+        } catch (error) {
+          finish(run, `取消失败：${String(error)}`, true);
+        }
+      } else {
+        finish(run, '已取消传输', true);
+      }
+      terminal.focus();
     },
     dispose: () => {
       disposed = true;
       if (active) finish(active, undefined, true);
+      if (draining) {
+        clearTimeout(draining.timer);
+        draining = undefined;
+        terminal.options.disableStdin = false;
+      }
     },
   };
 }

@@ -46,7 +46,7 @@ const remainingTime = computed(() => {
         </span>
       </div>
     </div>
-    <el-button size="small" @click="$emit('cancel')">取消传输</el-button>
+    <el-button size="small" :disabled="progress.status === '正在取消传输'" @click="$emit('cancel')">取消传输</el-button>
   </section>
 </template>
 
