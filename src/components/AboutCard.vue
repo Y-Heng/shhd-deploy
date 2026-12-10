@@ -58,7 +58,7 @@ async function openRelease(url: string) {
           @change="setAutoDownloadUpdate($event === true)"
         />
       </div>
-      <div class="about-version">启动时检查并下载新版本，安装前需确认。设置仅保存在本机。</div>
+      <div class="about-version">默认开启，启动时检查并下载新版本，安装前需确认。设置仅保存在本机。</div>
       <div v-if="updateError" class="update-error" role="alert">{{ updateError }}</div>
       <div v-if="updateVersion" class="about-header update-result" aria-live="polite">
         <span v-if="updateStatus === 'downloading'">正在下载 v{{ updateVersion }}…</span>

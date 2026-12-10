@@ -5,7 +5,7 @@ import { check, type Update } from '@tauri-apps/plugin-updater'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 const preferenceKey = 'shhd-deploy.auto-download-update'
-export const autoDownloadUpdate = ref(localStorage.getItem(preferenceKey) === 'true')
+export const autoDownloadUpdate = ref(localStorage.getItem(preferenceKey) !== 'false')
 const pendingUpdate = shallowRef<Update | null>(null)
 export const updateVersion = computed(() => pendingUpdate.value?.version)
 export const updateStatus = ref<'idle' | 'checking' | 'current' | 'available' | 'downloading' | 'ready' | 'installing'>('idle')
