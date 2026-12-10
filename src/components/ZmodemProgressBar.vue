@@ -17,6 +17,16 @@ function size(bytes: number) {
   const unit = Math.min(3, Math.floor(Math.log2(bytes) / 10));
   return `${(bytes / 1024 ** unit).toFixed(1)} ${units[unit]}`;
 }
+
+const remainingTime = computed(() => {
+  const { bytes, total, bytesPerSecond } = progress;
+  if (!bytesPerSecond || total === null || bytes >= total) return null;
+  const seconds = Math.ceil((total - bytes) / bytesPerSecond);
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} 分 ${seconds % 60} 秒`;
+  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+});
 </script>
 
 <template>
@@ -29,7 +39,12 @@ function size(bytes: number) {
         <span v-else-if="progress.bytes > 0" class="size">{{ size(progress.bytes) }}</span>
         <span class="status">{{ progress.status }}</span>
       </div>
-      <el-progress v-if="percent !== null" :percentage="percent" :stroke-width="6" />
+      <div v-if="percent !== null || progress.bytesPerSecond !== null" class="transfer-meter">
+        <el-progress v-if="percent !== null" :percentage="percent" :stroke-width="6" />
+        <span v-if="progress.bytesPerSecond !== null" class="rate">
+          {{ size(Math.round(progress.bytesPerSecond)) }}/s<span v-if="remainingTime"> · 预计剩余 {{ remainingTime }}</span>
+        </span>
+      </div>
     </div>
     <el-button size="small" @click="$emit('cancel')">取消传输</el-button>
   </section>
@@ -50,4 +65,7 @@ function size(bytes: number) {
 .filename { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 strong, .size, .status { white-space: nowrap; }
 .size, .status { color: var(--app-muted); }
+.transfer-meter { display: flex; align-items: center; gap: 12px; }
+.transfer-meter :deep(.el-progress) { flex: 1; min-width: 0; }
+.rate { color: var(--app-muted); font-size: 12px; white-space: nowrap; }
 </style>

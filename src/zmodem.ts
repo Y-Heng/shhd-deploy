@@ -9,6 +9,7 @@ export interface ZmodemProgress {
   name: string;
   bytes: number;
   total: number | null;
+  bytesPerSecond: number | null;
   status: string;
 }
 
@@ -89,6 +90,7 @@ interface Active {
   receive?: Download;
   progress: ZmodemProgress;
   progressAt: number;
+  rateTimer?: number;
 }
 
 const basename = (path: string) => path.split(/[/\\]/).pop()?.replace(/[\x00-\x1f\x7f]/g, '_');
@@ -145,12 +147,36 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
   const closeFile = (file: Resource) => file.close().catch(console.error);
 
   function update(run: Active, patch: Partial<ZmodemProgress>, immediate = true) {
+    if (active !== run) return;
+    if (patch.status !== undefined) {
+      clearInterval(run.rateTimer);
+      run.rateTimer = undefined;
+      patch = { ...patch, bytesPerSecond: null };
+    }
     run.progress = { ...run.progress, ...patch };
     const now = performance.now();
-    if (active === run && (immediate || now - run.progressAt >= 100)) {
+    if (immediate || now - run.progressAt >= 100) {
       run.progressAt = now;
       onProgress(run.progress);
     }
+  }
+
+  function startRateSampling(run: Active, status: string) {
+    update(run, { status });
+    if (active !== run) return;
+    let lastAt = performance.now();
+    let lastBytes = run.progress.bytes;
+    run.rateTimer = window.setInterval(() => {
+      const now = performance.now();
+      const bytes = run.progress.bytes;
+      const sample = (bytes - lastBytes) * 1000 / (now - lastAt);
+      const previous = run.progress.bytesPerSecond;
+      // Smooth bursty chunks, but show zero if no bytes moved in this interval.
+      const bytesPerSecond = sample > 0 && previous ? (previous + sample) / 2 : sample;
+      lastAt = now;
+      lastBytes = bytes;
+      update(run, { bytesPerSecond });
+    }, 1000);
   }
 
   function flush(run: Active) {
@@ -167,6 +193,7 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
   function finish(run: Active, text?: string, abort = false) {
     if (active !== run) return;
     active = undefined;
+    clearInterval(run.rateTimer);
     run.stop.abort();
     if (run.receive) void closeFile(run.receive.file);
     if (abort && !run.session.has_ended()) {
@@ -214,7 +241,7 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
           continue;
         }
         if (transfer.get_offset() !== 0) throw new Error('不支持从非零位置续传；请使用 SFTP');
-        update(run, { status: `正在上传 ${index + 1}/${paths.length}` });
+        startRateSampling(run, `正在上传 ${index + 1}/${paths.length}`);
         let offset = 0;
         do {
           const length = Math.min(CHUNK, size - offset);
@@ -275,14 +302,14 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
       if (download.received > (total ?? MAX_FILE)) throw new Error('接收数据超过文件大小');
       if (bytes.length) download.packets.push(bytes);
     } });
-    update(run, { status: '正在下载' });
+    startRateSampling(run, '正在下载');
     await flush(run);
   }
 
   function start(session: Session) {
     const run: Active = {
       session, stop: new AbortController(), output: [], sending: Promise.resolve(), progressAt: 0,
-      progress: { direction: session.type === 'send' ? 'upload' : 'download', name: '', bytes: 0, total: null,
+      progress: { direction: session.type === 'send' ? 'upload' : 'download', name: '', bytes: 0, total: null, bytesPerSecond: null,
         status: session.type === 'send' ? '选择上传文件' : '等待文件' },
     };
     active = run;

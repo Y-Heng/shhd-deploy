@@ -1,6 +1,6 @@
 [package]
 name = "shhd-deploy"
-version = "0.1.4"
+version = "0.1.5"
 description = "胡桃部署运维工具：隧道 / 后端部署 / 前端部署 / Docker 部署"
 edition = "2021"
 
