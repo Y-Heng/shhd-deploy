@@ -12,11 +12,12 @@ import { api } from '../api'
 import { bus, OPEN_SSH_EVENT, syncActiveSshServerIds, syncConnectingSshServerIds } from '../bus'
 import SftpPanel from '../components/SftpPanel.vue'
 import SystemInfoPanel from '../components/SystemInfoPanel.vue'
+import ZmodemProgressBar from '../components/ZmodemProgressBar.vue'
 import GripDots from '../components/GripDots.vue'
 import { dropPlaceByX, elementFromPointIgnoringDrag, isDropPlaceholder } from '../composables/groupedDragSort'
 import { createSshTerminal } from '../sshTerminal'
 import { sftpTransfer } from '../composables/useSftpTransfer'
-import { createZmodemSession, type ZmodemSessionController } from '../zmodem'
+import { createZmodemSession, type ZmodemProgress, type ZmodemSessionController } from '../zmodem'
 import type { AppConfig, QuickCommand, ServerConfig, TermClosedPayload, TermDataPayload } from '../types'
 
 interface TermSession {
@@ -27,6 +28,7 @@ interface TermSession {
   terminal: Terminal
   fitAddon: FitAddon
   zmodem?: ZmodemSessionController
+  zmodemProgress?: ZmodemProgress | null
   closed: boolean
   connecting: boolean
   popoutLabel: string
@@ -359,6 +361,7 @@ async function openSessionForServer(serverId: string) {
     session.zmodem = createZmodemSession({
       sessionId,
       terminal,
+      onProgress: progress => { session.zmodemProgress = progress },
     })
     session.connecting = false
     syncSessionFlags()
@@ -495,6 +498,10 @@ async function onTabPointerUp() {
 async function popoutSession(uiId: string) {
   const session = sessions.value.find(item => item.uiId === uiId)
   if (!session || session.connecting || session.closed || !session.sessionId || session.popoutLabel) return
+  if (session.zmodem?.isTransferring()) {
+    ElMessage.warning('请先完成或取消 ZMODEM 传输，再弹出终端')
+    return
+  }
   const label = `term-${session.sessionId}`
   const params = new URLSearchParams({
     sessionId: session.sessionId,
@@ -839,22 +846,24 @@ onMounted(async () => {
   await reloadConfig()
 
   unlisteners.push(
-    await listen<TermDataPayload>('term-data', event => {
+    await listen<TermDataPayload>('term-data', async event => {
       const session = sessions.value.find(item => item.sessionId === event.payload.sessionId)
       if (!session || session.popoutLabel) return
       const binary = atob(event.payload.data)
       const bytes = new Uint8Array(binary.length)
       for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
-      if (session.zmodem) {
-        session.zmodem.consume(bytes)
-      } else {
-        session.terminal.write(bytes)
+      try {
+        if (session.zmodem) await session.zmodem.consume(bytes)
+        else session.terminal.write(bytes)
+      } finally {
+        await api.terminalOutputConsumed(session.sessionId, event.payload.sequence)
       }
     }),
     await listen<TermClosedPayload>('term-closed', event => {
       const session = sessions.value.find(item => item.sessionId === event.payload.sessionId)
       if (!session || session.closed) return
       session.closed = true
+      session.zmodem?.dispose()
       session.connecting = false
       session.terminal.write('\r\n\x1b[31m[会话已断开]\x1b[0m\r\n')
       syncSessionFlags()
@@ -977,6 +986,7 @@ onUnmounted(() => {
         </div>
 
         <div v-for="session in sessions" v-show="session.uiId === activeSessionId && !session.popoutLabel" :key="session.uiId" class="session-workspace">
+          <ZmodemProgressBar v-if="session.zmodemProgress" :progress="session.zmodemProgress" @cancel="session.zmodem?.cancel()" />
           <div v-show="session.panelMode === 'terminal'" class="term-main">
             <div class="terminal-frame">
               <div v-if="session.connecting" class="term-connecting">

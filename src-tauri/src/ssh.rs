@@ -34,6 +34,7 @@ fn save_known_hosts(map: &HashMap<String, String>) {
 pub struct SshHandler {
     /// host:port 形式，作为 known_hosts 的键
     host_key_id: String,
+    terminal_slots: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 #[async_trait]
@@ -59,6 +60,17 @@ impl client::Handler for SshHandler {
                 self.host_key_id, saved, fingerprint
             )),
         }
+    }
+
+    async fn data(&mut self, _: russh::ChannelId, _: &[u8], _: &mut client::Session) -> Result<(), Self::Error> {
+        if let Some(slots) = &self.terminal_slots {
+            slots.acquire().await?.forget();
+        }
+        Ok(())
+    }
+
+    async fn extended_data(&mut self, channel: russh::ChannelId, _: u32, data: &[u8], session: &mut client::Session) -> Result<(), Self::Error> {
+        self.data(channel, data, session).await
     }
 }
 
@@ -216,16 +228,21 @@ pub fn explain_connect_error(error: &anyhow::Error, server: &ServerConfig) -> St
 /// 建立到目标服务器的连接；jump_server_id 存在时递归先连跳板机，
 /// 再在跳板机上开 direct-tcpip 通道抵达目标
 pub async fn connect(config: &AppConfig, server_id: &str) -> Result<SshConnection> {
-    connect_inner(config, server_id, 0).await
+    connect_inner(config, server_id, 0, None).await
 }
 
-async fn connect_inner(config: &AppConfig, server_id: &str, depth: u8) -> Result<SshConnection> {
+pub async fn connect_terminal(config: &AppConfig, server_id: &str, slots: Arc<tokio::sync::Semaphore>) -> Result<SshConnection> {
+    connect_inner(config, server_id, 0, Some(slots)).await
+}
+
+async fn connect_inner(config: &AppConfig, server_id: &str, depth: u8, terminal_slots: Option<Arc<tokio::sync::Semaphore>>) -> Result<SshConnection> {
     if depth > 4 {
         bail!("跳板机链过深或存在循环引用");
     }
     let server = config.find_server(server_id)?.clone();
     let handler = SshHandler {
         host_key_id: format!("{}:{}", server.host, server.port),
+        terminal_slots,
     };
 
     let (mut handle, parents, jump_server) = match &server.jump_server_id {
@@ -245,7 +262,7 @@ async fn connect_inner(config: &AppConfig, server_id: &str, depth: u8) -> Result
             (handle, Vec::new(), None)
         }
         Some(jump_id) => {
-            let jump_conn = Box::pin(connect_inner(config, jump_id, depth + 1)).await?;
+            let jump_conn = Box::pin(connect_inner(config, jump_id, depth + 1, None)).await?;
             let jump_server = jump_conn.server.clone();
             let channel = jump_conn
                 .handle

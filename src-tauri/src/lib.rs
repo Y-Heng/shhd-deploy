@@ -17,6 +17,7 @@ mod terminal;
 mod tunnel;
 mod window_chrome;
 mod sysinfo;
+mod zmodem_files;
 
 use config::AppConfig;
 use deploy_backend::{BackendDeployRequest, ProjectPackPreview, ReleaseRecord};
@@ -520,20 +521,13 @@ async fn terminal_write_raw(
     session_id: String,
     data: Vec<u8>,
 ) -> Result<(), String> {
-    state.terminals.write_raw(&session_id, data).await;
+    state.terminals.write_raw(&session_id, data).await
+}
+
+#[tauri::command]
+async fn terminal_output_consumed(state: State<'_, AppState>, session_id: String, sequence: u32) -> Result<(), String> {
+    state.terminals.output_consumed(&session_id, sequence).await;
     Ok(())
-}
-
-/// 保存二进制文件到本地路径
-#[tauri::command]
-async fn write_local_file(path: String, data: Vec<u8>) -> Result<(), String> {
-    std::fs::write(&path, data).map_err(|err| format!("写入本地文件失败: {}", err))
-}
-
-/// 读取本地二进制文件
-#[tauri::command]
-async fn read_local_file(path: String) -> Result<Vec<u8>, String> {
-    std::fs::read(&path).map_err(|err| format!("读取本地文件失败: {}", err))
 }
 
 /// 调整终端 PTY 行列
@@ -1029,8 +1023,12 @@ pub fn run() {
             terminal_open,
             terminal_write,
             terminal_write_raw,
-            write_local_file,
-            read_local_file,
+            terminal_output_consumed,
+            zmodem_files::zmodem_open_upload,
+            zmodem_files::zmodem_read_chunk,
+            zmodem_files::zmodem_open_download,
+            zmodem_files::zmodem_write_chunk,
+            zmodem_files::zmodem_commit_download,
             terminal_resize,
             terminal_close,
             get_home_dir,

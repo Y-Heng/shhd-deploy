@@ -1,368 +1,402 @@
-/**
- * ZMODEM (lrzsz) 文件传输支持模块
- *
- * 当终端收到 rz / sz 命令触发的 ZMODEM 协议特征码时，
- * 由 Sentry 拦截并管理 ZmodemSession，通过 Tauri 本地文件对话框及流式读写完成上传/下载。
- */
-
-import * as Zmodem from 'zmodem.js/src/zmodem_browser.js';
+import protocol from 'zmodem.js/src/zmodem.js';
 import type { Terminal } from '@xterm/xterm';
+import { Resource } from '@tauri-apps/api/core';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { api } from './api';
 
+export interface ZmodemProgress {
+  direction: 'upload' | 'download';
+  name: string;
+  bytes: number;
+  total: number | null;
+  status: string;
+}
+
 export interface ZmodemSessionController {
-  consume: (bytes: Uint8Array) => void;
+  consume: (bytes: Uint8Array) => Promise<void>;
   dispose: () => void;
+  cancel: () => void;
   isTransferring: () => boolean;
 }
 
-export interface ZmodemHandlerOptions {
-  sessionId: string;
-  terminal: Terminal;
-  onTransferStart?: (direction: 'upload' | 'download') => void;
-  onTransferEnd?: () => void;
+interface Header {
+  NAME: string;
+  _bytes4: number[];
 }
 
-interface ZmodemDetection {
-  confirm: () => ZmodemSessionInstance;
-  deny: () => void;
-}
-
-interface ZmodemSessionInstance {
+interface Session {
   type: 'send' | 'receive';
+  set_sender: (send: (bytes: number[]) => void) => void;
+  consume: (bytes: number[]) => void;
+  has_ended: () => boolean;
+  aborted: () => boolean;
+  get_trailing_bytes: () => number[];
   abort: () => void;
   close: () => Promise<void>;
   start: () => Promise<void>;
-  send_offer: (params: Record<string, unknown>) => Promise<ZmodemTransfer | undefined>;
-  on: (event: string, handler: (...args: unknown[]) => void) => void;
-  _create_header_bytes?: (name_and_args: unknown[]) => unknown[];
+  send_offer: (params: Record<string, unknown>) => Promise<Transfer | undefined>;
+  on(event: 'offer', handler: (offer: Offer) => void): void;
+  on(event: 'garbage', handler: (bytes: number[]) => void): void;
+  _input_buffer: number[];
+  _next_header_handler?: Record<string, (header: Header) => void>;
+  _consume_header: (header: Header) => void;
+  _consume_ZDATA_data: (packet: { ack_expected(): boolean; frame_end(): boolean }) => void;
+  _parse_and_consume_subpacket: () => unknown;
+  _next_subpacket_handler?: Session['_consume_ZDATA_data'];
+  _file_offset: number;
+  _send_header: (name: string, ...args: unknown[]) => void;
+  _send_ZRINIT: () => void;
+  _create_header_bytes: (args: unknown[]) => [number[], Header];
 }
 
-interface ZmodemTransfer {
+interface Transfer {
   get_offset: () => number;
-  get_details: () => { name?: string; size?: number };
-  on: (event: string, handler: () => void) => void;
+  send: (bytes: Uint8Array) => void;
+  end: (bytes: Uint8Array) => Promise<void>;
+}
+
+interface Offer {
+  get_details: () => { name?: string; size?: number | null };
+  on: (event: 'complete', handler: () => void) => void;
   skip: () => void;
-  accept: () => Promise<Uint8Array[]>;
-  send: (piece: Uint8Array) => void;
-  end: (piece: Uint8Array) => Promise<void>;
+  accept: (options: { on_input: (bytes: number[]) => void }) => Promise<void>;
 }
 
-interface ZmodemSentryInstance {
-  consume: (bytes: Uint8Array | number[]) => void;
-}
+const { Session: ZSession, ENCODELIB } = protocol as {
+  Session: { parse: (bytes: number[]) => Session | undefined };
+  ENCODELIB: { pack_u32_le: (offset: number) => number[] };
+};
+const CHUNK = 8 * 1024;
+const RECEIVE_WINDOW = 32 * 1024;
+const MAX_FILE = 0xffffffff;
+const SIGNATURE = [42, 42, 24, 66, 48]; // **<ZDLE>B0
 
-interface ZmodemSentryConstructor {
-  new (options: {
-    to_terminal: (octets: number[] | Uint8Array) => void;
-    sender: (octets: number[] | Uint8Array) => void;
-    on_retract: () => void;
-    on_detect: (detection: ZmodemDetection) => void;
-  }): ZmodemSentryInstance;
-}
-
-/** 格式化字节大小 */
-function formatSize(bytes: number): string {
-  if (bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  return `${(bytes / Math.pow(1024, i)).toFixed(2)} ${units[i]}`;
-}
-
-interface UploadFileItem {
+interface Download {
+  file: Resource;
   name: string;
-  size: number;
-  data: Uint8Array;
-  mtime: Date;
+  total: number | null;
+  received: number;
+  written: number;
+  packets: number[][];
+  complete: boolean;
 }
 
-/**
- * 自定义分块上传实现：
- * 1. 规避浏览器中缺少 onprogress 或 FileReader 一次性读取导致的无进度问题；
- * 2. 真实按 8KB~64KB 切片发送并即时更新终端进度条；
- * 3. 支持多文件批量顺序传输与覆盖模式（ZF1_ZMCLOB）。
- */
-async function sendFilesWithProgress(
-  session: ZmodemSessionInstance,
-  files: UploadFileItem[],
-  terminal: Terminal
-): Promise<void> {
-  const CHUNK_SIZE = 8192; // 8 KB 每块
-
-  for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
-    const file = files[fileIndex];
-    terminal.write(`\r\n\x1b[36m[ZMODEM] 正在发送 (${fileIndex + 1}/${files.length}): ${file.name} (${formatSize(file.size)})\x1b[0m\r\n`);
-
-    const offerParams = {
-      name: file.name,
-      size: file.size,
-      mtime: file.mtime,
-      files_remaining: files.length - fileIndex,
-      bytes_remaining: files.slice(fileIndex).reduce((acc, cur) => acc + cur.size, 0),
-    };
-
-    const xfer = await session.send_offer(offerParams);
-    if (!xfer) {
-      terminal.write(`\r\x1b[K\x1b[33m[ZMODEM] 远端跳过文件: ${file.name}\x1b[0m\r\n`);
-      continue;
-    }
-
-    const total = file.size;
-    let offset = xfer.get_offset();
-    const data = file.data;
-
-    // 分块发送文件内容
-    while (offset + CHUNK_SIZE < total) {
-      const piece = data.subarray(offset, offset + CHUNK_SIZE);
-      xfer.send(piece);
-      offset += piece.length;
-
-      const percent = total > 0 ? Math.min(100, Math.floor((offset / total) * 100)) : 100;
-      terminal.write(`\r\x1b[K[ZMODEM] ${file.name}: ${percent}% (${formatSize(offset)} / ${formatSize(total)})`);
-
-      // 让出事件循环，保证终端即时刷新与 PTY 发送缓冲
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    }
-
-    // 发送最后一块并结束此文件
-    const lastPiece = data.subarray(offset, total);
-    await xfer.end(lastPiece);
-    terminal.write(`\r\x1b[K\x1b[32m[ZMODEM] 已完成: ${file.name} (100%)\x1b[0m\r\n`);
-  }
+interface Active {
+  session: Session;
+  stop: AbortController;
+  output: number[][];
+  sending: Promise<void>;
+  receive?: Download;
+  progress: ZmodemProgress;
+  progressAt: number;
 }
 
-export function createZmodemSession(options: ZmodemHandlerOptions): ZmodemSessionController {
-  const { sessionId, terminal, onTransferStart, onTransferEnd } = options;
+const basename = (path: string) => path.split(/[/\\]/).pop()?.replace(/[\x00-\x1f\x7f]/g, '_');
 
-  let activeSession: ZmodemSessionInstance | null = null;
-  let isTransferActive = false;
-
-  const sender = (octets: number[] | Uint8Array) => {
-    api.terminalWriteRaw(sessionId, octets).catch((err) => {
-      console.error('[ZMODEM] 写入远端失败:', err);
-    });
-  };
-
-  const toTerminal = (octets: number[] | Uint8Array) => {
-    const bytes = octets instanceof Uint8Array ? octets : new Uint8Array(octets);
-    terminal.write(bytes);
-  };
-
-  const reset = () => {
-    if (isTransferActive) {
-      isTransferActive = false;
-      terminal.options.disableStdin = false;
-      terminal.focus();
-      onTransferEnd?.();
-    }
-    activeSession = null;
-  };
-
-  // 处理上传（用户执行 rz 时，远端发送 ZRINIT，此时 session.type === "send"）
-  const handleSendSession = async (session: ZmodemSessionInstance) => {
-    isTransferActive = true;
-    activeSession = session;
-    terminal.options.disableStdin = true;
-    onTransferStart?.('upload');
-
-    // 启用覆盖模式（ZF1 = 4 / ZF1_ZMCLOB），使服务端 rz 强制覆盖同名文件而不是跳过
-    const origCreateHeaderBytes = session._create_header_bytes;
-    if (origCreateHeaderBytes) {
-      session._create_header_bytes = function (name_and_args: unknown[]) {
-        const res = origCreateHeaderBytes.call(this, name_and_args) as [number[], { _bytes4: number[] }];
-        if (name_and_args && name_and_args[0] === 'ZFILE' && res && res[1] && res[1]._bytes4) {
-          res[1]._bytes4[2] = 4; // ZF1_ZMCLOB: 强制覆盖
-          const formatter = (this as unknown as { _get_header_formatter: (name: unknown) => string })._get_header_formatter(name_and_args[0]);
-          res[0] = (res[1] as unknown as Record<string, (enc: unknown) => number[]>)[formatter](
-            (this as unknown as { _zencoder: unknown })._zencoder
-          );
-        }
-        return res;
+// zmodem.js assumes an unlimited receive buffer and doesn't ACK ZCRCW data frames.
+// Advertise a finite window and accept another ZDATA frame after each ACK.
+function limitReceiveWindow(session: Session) {
+  session._send_ZRINIT = () => session._send_header('ZRINIT', ['CANFDX', 'CANOVIO', 'CANFC32'], RECEIVE_WINDOW);
+  const parse = session._parse_and_consume_subpacket;
+  session._parse_and_consume_subpacket = function () {
+    const dataFrame = this._next_subpacket_handler === this._consume_ZDATA_data;
+    const packet = parse.call(this) as Parameters<Session['_consume_ZDATA_data']>[0] | undefined;
+    if (dataFrame && packet?.frame_end() && packet.ack_expected()) {
+      const next = this._next_header_handler!;
+      next.ZDATA = (header) => {
+        // Use the library's offset check and reinstall the file's ZEOF handler.
+        const offset = header._bytes4.reduceRight((sum, byte) => sum * 256 + byte, 0);
+        if (offset !== this._file_offset) throw new Error('接收位置不一致');
+        this._next_subpacket_handler = this._consume_ZDATA_data;
+        this._next_header_handler = next;
       };
+      this._send_header('ZACK', ENCODELIB.pack_u32_le(this._file_offset));
     }
-
-    session.on('session_end', () => {
-      reset();
-    });
-
-    try {
-      // 打开文件弹窗前和后确保鼠标指针显示
-      await api.restoreMouseCursor().catch(() => {});
-      const selected = await openDialog({
-        title: '选择要上传的文件（rz）',
-        multiple: true,
-      });
-      await api.restoreMouseCursor().catch(() => {});
-      if (!selected) {
-        // 用户取消了选择，向远端发送中止序列
-        terminal.write('\r\n\x1b[33m[ZMODEM] 取消上传\x1b[0m\r\n');
-        try {
-          session.abort();
-        } catch {
-          // ignore
-        }
-        reset();
-        return;
-      }
-
-      const paths = Array.isArray(selected) ? selected : [selected];
-      if (paths.length === 0) {
-        session.abort();
-        reset();
-        return;
-      }
-
-      // 读取本地文件二进制内容
-      const uploadFiles: UploadFileItem[] = [];
-      for (const p of paths) {
-        const bytes = await api.readLocalFile(p);
-        const u8 = new Uint8Array(bytes);
-        const fileName = p.replace(/\\/g, '/').split('/').pop() || 'upload.bin';
-        uploadFiles.push({
-          name: fileName,
-          size: u8.length,
-          data: u8,
-          mtime: new Date(),
-        });
-      }
-
-      terminal.write(`\r\n\x1b[32m[ZMODEM] 准备上传 ${uploadFiles.length} 个文件（已开启同名覆盖）…\x1b[0m\r\n`);
-
-      // 使用自定义的分块流式上传，保证精准进度反馈与同名覆盖
-      await sendFilesWithProgress(session, uploadFiles, terminal);
-
-      await session.close();
-      terminal.write('\x1b[32m[ZMODEM] 所有文件传输完成\x1b[0m\r\n');
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      terminal.write(`\r\n\x1b[31m[ZMODEM] 上传错误: ${msg}\x1b[0m\r\n`);
-      try {
-        session.abort();
-      } catch {
-        // ignore
-      }
-    } finally {
-      reset();
-    }
+    return packet;
   };
+}
 
-  // 处理下载（用户执行 sz 时，远端发送 ZRQINIT，此时 session.type === "receive"）
-  const handleReceiveSession = async (session: ZmodemSessionInstance) => {
-    isTransferActive = true;
-    activeSession = session;
-    terminal.options.disableStdin = true;
-    onTransferStart?.('download');
+function configureUpload(session: Session) {
+  const createHeader = session._create_header_bytes;
+  session._create_header_bytes = function (args) {
+    const result = createHeader.call(this, args);
+    if (args[0] !== 'ZFILE') return result;
+    const header = result[1] as Header & { to_binary16: (encoder: unknown) => number[] };
+    header._bytes4[2] = 4; // ZMCLOB: preserve the existing same-name overwrite behavior.
+    return [header.to_binary16((this as Session & { _zencoder: unknown })._zencoder), header];
+  };
+  const consumeHeader = session._consume_header;
+  session._consume_header = function (header) {
+    // rz can repeat its initial advertisement while the file dialog is open.
+    if (header.NAME !== 'ZRINIT' || this._next_header_handler?.ZRINIT) consumeHeader.call(this, header);
+  };
+}
 
-    session.on('session_end', () => {
-      reset();
-    });
+export function createZmodemSession({ sessionId, terminal, onProgress }: {
+  sessionId: string;
+  terminal: Terminal;
+  onProgress: (progress: ZmodemProgress | null) => void;
+}): ZmodemSessionController {
+  let active: Active | undefined;
+  let pendingHeader: number[] = [];
+  let disposed = false;
 
-    session.on('offer', async (...args: unknown[]) => {
-      const xfer = args[0] as ZmodemTransfer;
-      const details = xfer.get_details();
-      const fileName = details.name || 'download.bin';
-      const fileSize = details.size || 0;
+  const message = (text: string) => terminal.write(`\r\n[ZMODEM] ${text}\r\n`);
+  const closeFile = (file: Resource) => file.close().catch(console.error);
 
-      terminal.write(`\r\n\x1b[36m[ZMODEM] 接收文件提议: ${fileName} (${formatSize(fileSize)})\x1b[0m\r\n`);
+  function update(run: Active, patch: Partial<ZmodemProgress>, immediate = true) {
+    run.progress = { ...run.progress, ...patch };
+    const now = performance.now();
+    if (active === run && (immediate || now - run.progressAt >= 100)) {
+      run.progressAt = now;
+      onProgress(run.progress);
+    }
+  }
 
-      // 选择本地保存路径
-      let savePath: string | null = null;
-      try {
-        await api.restoreMouseCursor().catch(() => {});
-        savePath = await saveDialog({
-          title: `保存文件: ${fileName}`,
-          defaultPath: fileName,
-        });
-        await api.restoreMouseCursor().catch(() => {});
-      } catch (err) {
-        console.error('[ZMODEM] 打开保存对话框失败:', err);
-      }
-
-      if (!savePath) {
-        terminal.write(`\r\n\x1b[33m[ZMODEM] 用户拒绝保存: ${fileName}\x1b[0m\r\n`);
-        xfer.skip();
-        return;
-      }
-
-      xfer.on('input', () => {
-        const offset = xfer.get_offset();
-        const percent = fileSize > 0 ? Math.min(100, Math.floor((offset / fileSize) * 100)) : 100;
-        terminal.write(`\r\x1b[K[ZMODEM] 接收 ${fileName}: ${percent}% (${formatSize(offset)} / ${formatSize(fileSize)})`);
+  function flush(run: Active) {
+    const packets = run.output.splice(0);
+    if (packets.length) {
+      run.sending = run.sending.then(async () => {
+        for (const packet of packets) await api.terminalWriteRaw(sessionId, packet);
       });
+      void run.sending.catch((error) => finish(run, `传输失败：${String(error)}`));
+    }
+    return run.sending;
+  }
 
+  function finish(run: Active, text?: string, abort = false) {
+    if (active !== run) return;
+    active = undefined;
+    run.stop.abort();
+    if (run.receive) void closeFile(run.receive.file);
+    if (abort && !run.session.has_ended()) {
+      run.output.length = 0;
+      run.session.abort();
+      void flush(run);
+    }
+    if (text && !disposed) message(text);
+    terminal.options.disableStdin = false;
+    onProgress(null);
+  }
+
+  // Reject abandoned protocol promises without leaving a listener on every transmitted chunk.
+  function waitFor<T>(run: Active, promise: Promise<T>): Promise<T> {
+    const signal = run.stop.signal;
+    return new Promise<T>((resolve, reject) => {
+      const stop = () => reject(signal.reason);
+      if (signal.aborted) stop();
+      else signal.addEventListener('abort', stop, { once: true });
+      promise.then(resolve, reject).then(() => signal.removeEventListener('abort', stop));
+    });
+  }
+
+  async function upload(run: Active) {
+    await api.restoreMouseCursor().catch(() => {});
+    run.stop.signal.throwIfAborted();
+    const selected = await openDialog({ title: '选择要上传的文件（rz）', multiple: true });
+    run.stop.signal.throwIfAborted();
+    if (!selected?.length) return finish(run, '已取消上传', true);
+    const paths = Array.isArray(selected) ? selected : [selected];
+
+    for (const [index, path] of paths.entries()) {
+      const name = basename(path) || 'upload.bin';
+      update(run, { name, bytes: 0, total: null, status: `正在打开文件 ${index + 1}/${paths.length}` });
+      const { rid, size } = await api.zmodemOpenUpload(path);
+      const file = new Resource(rid);
       try {
-        const payloads = await xfer.accept();
-        terminal.write(`\r\x1b[K\x1b[32m[ZMODEM] 接收完成，正在写入本地磁盘: ${savePath}…\x1b[0m\r\n`);
-
-        // 将 payloads 合并成单一 Uint8Array
-        let totalLen = 0;
-        for (const p of payloads) totalLen += p.length;
-        const merged = new Uint8Array(totalLen);
+        run.stop.signal.throwIfAborted();
+        update(run, { total: size, status: `等待远端接收 ${index + 1}/${paths.length}` });
+        const offer = run.session.send_offer({ name, size, files_remaining: paths.length - index });
+        await waitFor(run, flush(run));
+        const transfer = await waitFor(run, offer);
+        if (!transfer) {
+          message(`远端跳过：${name}`);
+          continue;
+        }
+        if (transfer.get_offset() !== 0) throw new Error('不支持从非零位置续传；请使用 SFTP');
+        update(run, { status: `正在上传 ${index + 1}/${paths.length}` });
         let offset = 0;
-        for (const p of payloads) {
-          merged.set(p, offset);
-          offset += p.length;
-        }
-
-        await api.writeLocalFile(savePath, merged);
-        terminal.write(`\x1b[32m[ZMODEM] 保存成功: ${fileName} (${formatSize(merged.length)})\x1b[0m\r\n`);
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        terminal.write(`\r\n\x1b[31m[ZMODEM] 接收保存失败: ${msg}\x1b[0m\r\n`);
-        try {
-          session.abort();
-        } catch {
-          // ignore
-        }
+        do {
+          const length = Math.min(CHUNK, size - offset);
+          const piece = length ? new Uint8Array(await api.zmodemReadChunk(rid, length)) : new Uint8Array(0);
+          run.stop.signal.throwIfAborted();
+          offset += piece.length;
+          if (offset === size) {
+            const completed = transfer.end(piece);
+            await waitFor(run, flush(run));
+            update(run, { bytes: offset, status: '等待远端确认' });
+            await waitFor(run, completed);
+          } else {
+            transfer.send(piece);
+            await waitFor(run, flush(run));
+            update(run, { bytes: offset }, false);
+          }
+        } while (offset < size);
+        message(`上传完成：${name}`);
+      } finally {
+        await closeFile(file);
       }
-    });
-
-    try {
-      await session.start();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      terminal.write(`\r\n\x1b[31m[ZMODEM] 传输中断: ${msg}\x1b[0m\r\n`);
-    } finally {
-      reset();
     }
-  };
+    const closed = run.session.close();
+    await waitFor(run, flush(run));
+    await waitFor(run, closed);
+    finish(run);
+  }
 
-  const SentryClass = Zmodem.Sentry as unknown as ZmodemSentryConstructor;
-  const sentry = new SentryClass({
-    to_terminal: toTerminal,
-    sender: sender,
-    on_retract: () => {
-      reset();
-    },
-    on_detect: (detection: ZmodemDetection) => {
-      const session = detection.confirm();
-      if (session.type === 'send') {
-        handleSendSession(session);
-      } else {
-        handleReceiveSession(session);
+  async function accept(run: Active, offer: Offer) {
+    const details = offer.get_details();
+    const name = basename(details.name ?? '') || 'download.bin';
+    const total = details.size ?? null;
+    if (total !== null && (!Number.isInteger(total) || total < 0 || total > MAX_FILE)) {
+      message(`跳过 ${name}：ZMODEM 仅支持小于 4 GiB 的文件，请使用 SFTP`);
+      offer.skip();
+      await flush(run);
+      return;
+    }
+    update(run, { name, bytes: 0, total, status: '选择保存位置' });
+    await api.restoreMouseCursor().catch(() => {});
+    run.stop.signal.throwIfAborted();
+    const path = await saveDialog({ title: `保存文件：${name}`, defaultPath: name });
+    run.stop.signal.throwIfAborted();
+    if (!path) {
+      message(`已跳过：${name}`);
+      update(run, { name: '', bytes: 0, total: null, status: '等待文件' });
+      offer.skip();
+      await flush(run);
+      return;
+    }
+    const file = new Resource(await api.zmodemOpenDownload(path));
+    if (run.stop.signal.aborted) return closeFile(file);
+    const download: Download = { file, name, total, received: 0, written: 0, packets: [], complete: false };
+    run.receive = download;
+    offer.on('complete', () => { download.complete = true; });
+    void offer.accept({ on_input: (bytes) => {
+      download.received += bytes.length;
+      if (download.received > (total ?? MAX_FILE)) throw new Error('接收数据超过文件大小');
+      if (bytes.length) download.packets.push(bytes);
+    } });
+    update(run, { status: '正在下载' });
+    await flush(run);
+  }
+
+  function start(session: Session) {
+    const run: Active = {
+      session, stop: new AbortController(), output: [], sending: Promise.resolve(), progressAt: 0,
+      progress: { direction: session.type === 'send' ? 'upload' : 'download', name: '', bytes: 0, total: null,
+        status: session.type === 'send' ? '选择上传文件' : '等待文件' },
+    };
+    active = run;
+    terminal.options.disableStdin = true;
+    update(run, {});
+    session.on('garbage', (bytes) => terminal.write(Uint8Array.from(bytes)));
+    session.set_sender((bytes) => {
+      run.output.push(bytes);
+      // Library keepalives and upload offer continuations can run outside consume().
+      if (session.type === 'send') void flush(run);
+    });
+    const fail = (error: unknown) => finish(run, `传输失败：${String(error)}`, true);
+    if (session.type === 'send') {
+      configureUpload(session);
+      void upload(run).catch(fail);
+    } else {
+      limitReceiveWindow(session);
+      session.on('offer', (offer) => { void accept(run, offer).catch(fail); });
+      void session.start();
+      void flush(run);
+    }
+  }
+
+  async function receive(run: Active, bytes: Uint8Array) {
+    try {
+      for (let at = 0; at < bytes.length && active === run; at += CHUNK) {
+        run.session.consume(Array.from(bytes.subarray(at, at + CHUNK)));
+        if (run.session._input_buffer.length > RECEIVE_WINDOW * 2) throw new Error('ZMODEM 数据帧过大');
+        const download = run.receive;
+        if (download) {
+          const packets = download.packets.splice(0);
+          if (packets.length) {
+            const data = packets.flat();
+            await api.zmodemWriteChunk(download.file.rid, data);
+            run.stop.signal.throwIfAborted();
+            download.written += data.length;
+            update(run, { bytes: download.written }, false);
+          }
+          if (download.complete) {
+            if (download.total !== null && download.written !== download.total) throw new Error('文件大小不一致');
+            await api.zmodemCommitDownload(download.file.rid);
+            run.receive = undefined;
+            run.stop.signal.throwIfAborted();
+            message(`下载完成：${download.name}`);
+            update(run, { bytes: download.written, total: download.written, status: '保存完成' });
+          }
+        }
+        await flush(run); // ACK / ZRINIT only after bytes are written / the file is saved.
+        if (run.session.has_ended()) {
+          const trailing = run.session.get_trailing_bytes();
+          finish(run);
+          if (trailing.length) terminal.write(Uint8Array.from(trailing));
+          await consume(bytes.subarray(at + CHUNK));
+        }
       }
-    },
-  });
+    } catch (error) {
+      finish(run, run.session.aborted() ? '远端已中止传输' : `接收失败：${String(error)}`, true);
+    }
+  }
+
+  async function consume(bytes: Uint8Array): Promise<void> {
+    if (disposed || !bytes.length) return;
+    const run = active;
+    if (run?.session.type === 'receive') return receive(run, bytes);
+    if (run) {
+      try {
+        for (let at = 0; at < bytes.length && !run.session.has_ended(); at += CHUNK) {
+          run.session.consume(Array.from(bytes.subarray(at, at + CHUNK)));
+          if (run.session._input_buffer.length > RECEIVE_WINDOW * 2) throw new Error('ZMODEM 响应过大');
+        }
+      } catch (error) {
+        finish(run, run.session.aborted() ? '远端已中止传输' : `上传失败：${String(error)}`, true);
+      }
+      return;
+    }
+
+    // Keep only a possible partial signature/header between SSH events. Don't send
+    // the handshake to xterm or depend on the SSH event ending at the header boundary.
+    const text: number[] = [];
+    for (let at = 0; at < bytes.length; at++) {
+      pendingHeader.push(bytes[at]);
+      while (pendingHeader.length && !SIGNATURE.every((byte, i) => i >= pendingHeader.length || pendingHeader[i] === byte)) {
+        text.push(pendingHeader.shift()!);
+      }
+      if (pendingHeader.length < SIGNATURE.length) continue;
+      if (bytes[at] === 10 || bytes[at] === 138) {
+        const header = pendingHeader;
+        pendingHeader = [];
+        let session: Session | undefined;
+        try { session = ZSession.parse(header.slice()); } catch { /* not a supported handshake */ }
+        if (session) {
+          if (text.length) terminal.write(Uint8Array.from(text));
+          start(session);
+          if (bytes[at + 1] === 17) at++;
+          return consume(bytes.subarray(at + 1));
+        }
+        text.push(...header);
+      } else if (pendingHeader.length === 20) {
+        text.push(...pendingHeader);
+        pendingHeader = [];
+      }
+    }
+    if (text.length) terminal.write(Uint8Array.from(text));
+  }
 
   return {
-    consume: (bytes: Uint8Array) => {
-      try {
-        sentry.consume(bytes);
-      } catch (err) {
-        console.error('[ZMODEM] consume 异常:', err);
-        reset();
-      }
+    consume,
+    isTransferring: () => !!active,
+    cancel: () => {
+      if (active) finish(active, '已取消传输', true);
     },
     dispose: () => {
-      if (activeSession) {
-        try {
-          activeSession.abort();
-        } catch {
-          // ignore
-        }
-      }
-      reset();
+      disposed = true;
+      if (active) finish(active, undefined, true);
     },
-    isTransferring: () => isTransferActive,
   };
 }

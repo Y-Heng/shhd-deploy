@@ -10,8 +10,9 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { api } from "../api";
 import SftpPanel from "../components/SftpPanel.vue";
+import ZmodemProgressBar from "../components/ZmodemProgressBar.vue";
 import { createSshTerminal } from "../sshTerminal";
-import { createZmodemSession, type ZmodemSessionController } from "../zmodem";
+import { createZmodemSession, type ZmodemProgress, type ZmodemSessionController } from "../zmodem";
 import { sftpTransfer } from "../composables/useSftpTransfer";
 import type { TermClosedPayload, TermDataPayload } from "../types";
 const props = defineProps<{
@@ -25,6 +26,7 @@ type PanelMode = "terminal" | "sftp";
 const panelMode = ref<PanelMode>("terminal");
 const closed = ref(false);
 const termHost = ref<HTMLElement | null>(null);
+const zmodemProgress = ref<ZmodemProgress | null>(null);
 
 let terminal: Terminal | null = null;
 let fitAddon: FitAddon | null = null;
@@ -32,13 +34,13 @@ let zmodem: ZmodemSessionController | null = null;
 let terminalResizeTimer: ReturnType<typeof setTimeout> | null = null;
 const unlisteners: UnlistenFn[] = [];
 
-function writeBytes(data: string) {
+async function writeBytes(data: string) {
   if (!terminal) return;
   const binary = atob(data);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
   if (zmodem) {
-    zmodem.consume(bytes);
+    await zmodem.consume(bytes);
   } else {
     terminal.write(bytes);
   }
@@ -81,6 +83,7 @@ onMounted(async () => {
   zmodem = createZmodemSession({
     sessionId: props.sessionId,
     terminal,
+    onProgress: (progress) => { zmodemProgress.value = progress; },
   });
   terminal.onData((data) => {
     if (!closed.value) api.terminalWrite(props.sessionId, data);
@@ -106,13 +109,18 @@ onMounted(async () => {
     terminal.focus();
   }
   unlisteners.push(
-    await listen<TermDataPayload>("term-data", (event) => {
+    await listen<TermDataPayload>("term-data", async (event) => {
       if (event.payload.sessionId !== props.sessionId) return;
-      writeBytes(event.payload.data);
+      try {
+        await writeBytes(event.payload.data);
+      } finally {
+        await api.terminalOutputConsumed(props.sessionId, event.payload.sequence);
+      }
     }),
     await listen<TermClosedPayload>("term-closed", (event) => {
       if (event.payload.sessionId !== props.sessionId || closed.value) return;
       closed.value = true;
+      zmodem?.dispose();
       terminal?.write("\r\n\x1b[31m[会话已断开]\x1b[0m\r\n");
     })
   );
@@ -143,6 +151,7 @@ onUnmounted(() => {
         </button>
       </div>
     </div>
+    <ZmodemProgressBar v-if="zmodemProgress" :progress="zmodemProgress" @cancel="zmodem?.cancel()" />
     <div v-if="sftpTransfer.running.value && panelMode !== 'sftp'" class="sftp-transfer-bar">
       <div class="sftp-transfer-text">
         <strong>SFTP 上传</strong>

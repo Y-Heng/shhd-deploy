@@ -7,9 +7,10 @@ use base64::Engine;
 use russh::{ChannelMsg, Pty};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
 
 /// 交互式 PTY 终端模式。OCRNL 必须为 0，否则 PowerShell 用 CR 重绘提示符时会变成换行。
 /// Windows ConPTY 本身已输出 CRLF，ONLCR 再开会空一行。
@@ -52,6 +53,9 @@ const CLEAR_SCREEN: &[u8] = b"cls\r";
 enum TermCommand {
     /// 用户键入的数据
     Write(Vec<u8>),
+    /// 协议数据：SSH 接受字节后再应答前端。
+    WriteRaw(Vec<u8>, oneshot::Sender<Result<(), String>>),
+    OutputConsumed(u32),
     /// 调整终端窗口大小（列, 行）
     Resize(u32, u32),
     /// 关闭会话
@@ -63,6 +67,7 @@ enum TermCommand {
 #[serde(rename_all = "camelCase")]
 struct TermDataPayload {
     session_id: String,
+    sequence: u32,
     data: String,
 }
 
@@ -225,7 +230,10 @@ impl TerminalManager {
         rows: u32,
     ) -> Result<String> {
         let started = Instant::now();
-        let conn = ssh::connect(&config, server_id).await?;
+        // russh queues data before calling the handler. Limit that queue even for
+        // older sz versions that ignore the ZMODEM receive window.
+        let slots = Arc::new(Semaphore::new(16));
+        let conn = ssh::connect_terminal(&config, server_id, slots.clone()).await?;
         crate::logger::append_log(&format!(
             "terminal 握手 [{}] {} ms",
             server_id,
@@ -265,28 +273,26 @@ impl TerminalManager {
             let _conn = conn;
             let mut channel = channel;
             let mut win_boot = if windows { Some(WinBoot::new()) } else { None };
+            let mut sequence = 0u32;
+            let mut pending_output = None;
             loop {
                 let boot_deadline = win_boot.as_ref().and_then(|boot| boot.deadline());
                 tokio::select! {
-                    message = channel.wait() => {
+                    message = channel.wait(), if pending_output.is_none() => {
                         let mut inject = None;
                         match &message {
-                            Some(ChannelMsg::Data { data }) => {
+                            Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                                sequence = sequence.wrapping_add(1);
                                 let payload = TermDataPayload {
                                     session_id: task_session_id.clone(),
+                                    sequence,
                                     data: base64::engine::general_purpose::STANDARD.encode(data),
                                 };
-                                let _ = app.emit("term-data", payload);
-                                if let Some(boot) = win_boot.as_mut() {
-                                    inject = boot.on_output(data.as_ref());
+                                if app.emit("term-data", payload).is_ok() {
+                                    pending_output = Some(tokio::time::Instant::now() + Duration::from_secs(15));
+                                } else {
+                                    slots.add_permits(1);
                                 }
-                            }
-                            Some(ChannelMsg::ExtendedData { data, .. }) => {
-                                let payload = TermDataPayload {
-                                    session_id: task_session_id.clone(),
-                                    data: base64::engine::general_purpose::STANDARD.encode(data),
-                                };
-                                let _ = app.emit("term-data", payload);
                                 if let Some(boot) = win_boot.as_mut() {
                                     inject = boot.on_output(data.as_ref());
                                 }
@@ -303,15 +309,37 @@ impl TerminalManager {
                             Some(TermCommand::Write(bytes)) => {
                                 if channel.data(&bytes[..]).await.is_err() { break; }
                             }
-                        Some(TermCommand::Resize(new_cols, new_rows)) => {
-                            // 避免对未变化的相同行列重复触发 Windows ConPTY 的窗口重绘
-                            let _ = channel.window_change(new_cols, new_rows, 0, 0).await;
-                        }
+                            Some(TermCommand::WriteRaw(bytes, reply)) => {
+                                let result = channel.data(&bytes[..]).await.map_err(|error| error.to_string());
+                                let failed = result.is_err();
+                                let _ = reply.send(result);
+                                if failed { break; }
+                            }
+                            Some(TermCommand::OutputConsumed(acked)) => {
+                                if acked == sequence && pending_output.take().is_some() {
+                                    slots.add_permits(1);
+                                }
+                            }
+                            Some(TermCommand::Resize(new_cols, new_rows)) => {
+                                // 避免对未变化的行列重复触发 Windows ConPTY 重绘
+                                let _ = channel.window_change(new_cols, new_rows, 0, 0).await;
+                            }
                             Some(TermCommand::Close) | None => {
                                 let _ = channel.close().await;
                                 break;
                             }
                         }
+                    }
+                    _ = async {
+                        if let Some(deadline) = pending_output {
+                            tokio::time::sleep_until(deadline).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        // 窗口切换期间可能没有监听者，不能让一帧输出阻塞整个会话。
+                        pending_output = None;
+                        slots.add_permits(1);
                     }
                     _ = async {
                         if let Some(deadline) = boot_deadline {
@@ -328,6 +356,7 @@ impl TerminalManager {
                     }
                 }
             }
+            slots.close();
             let _ = app.emit(
                 "term-closed",
                 TermClosedPayload {
@@ -350,10 +379,17 @@ impl TerminalManager {
     }
 
     /// 向会话写入原始字节（供 ZMODEM / lrzsz 等二进制协议使用）
-    pub async fn write_raw(&self, session_id: &str, data: Vec<u8>) {
+    pub async fn write_raw(&self, session_id: &str, data: Vec<u8>) -> Result<(), String> {
+        let sender = self.sessions.lock().await.get(session_id).cloned().ok_or("终端已断开")?;
+        let (reply, result) = oneshot::channel();
+        sender.send(TermCommand::WriteRaw(data, reply)).await.map_err(|_| "终端已断开")?;
+        result.await.map_err(|_| "终端已断开".to_string())?
+    }
+
+    pub async fn output_consumed(&self, session_id: &str, sequence: u32) {
         let sender = { self.sessions.lock().await.get(session_id).cloned() };
         if let Some(sender) = sender {
-            let _ = sender.send(TermCommand::Write(data)).await;
+            let _ = sender.send(TermCommand::OutputConsumed(sequence)).await;
         }
     }
 

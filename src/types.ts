@@ -51,6 +51,7 @@ export interface TunnelConfig {
 /** 终端输出事件：data 为 base64 原始字节 */
 export interface TermDataPayload {
   sessionId: string;
+  sequence: number;
   data: string;
 }
 

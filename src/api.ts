@@ -81,13 +81,13 @@ export const api = {
       sessionId,
       data: Array.from(data),
     }),
-  writeLocalFile: (path: string, data: number[] | Uint8Array) =>
-    invoke<void>("write_local_file", {
-      path,
-      data: Array.from(data),
-    }),
-  readLocalFile: (path: string) =>
-    invoke<number[]>("read_local_file", { path }),
+  terminalOutputConsumed: (sessionId: string, sequence: number) =>
+    invoke<void>("terminal_output_consumed", { sessionId, sequence }),
+  zmodemOpenUpload: (path: string) => invoke<{ rid: number; size: number }>("zmodem_open_upload", { path }),
+  zmodemReadChunk: (rid: number, len: number) => invoke<ArrayBuffer>("zmodem_read_chunk", { rid, len }),
+  zmodemOpenDownload: (path: string) => invoke<number>("zmodem_open_download", { path }),
+  zmodemWriteChunk: (rid: number, data: number[]) => invoke<void>("zmodem_write_chunk", { rid, data }),
+  zmodemCommitDownload: (rid: number) => invoke<void>("zmodem_commit_download", { rid }),
   restoreMouseCursor: () => invoke<void>("restore_mouse_cursor"),
   terminalResize: (sessionId: string, cols: number, rows: number) =>
     invoke<void>("terminal_resize", { sessionId, cols, rows }),
