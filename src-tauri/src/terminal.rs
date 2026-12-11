@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
 
 /// 交互式 PTY 终端模式。OCRNL 必须为 0，否则 PowerShell 用 CR 重绘提示符时会变成换行。
 /// Windows ConPTY 本身已输出 CRLF，ONLCR 再开会空一行。
@@ -76,6 +76,7 @@ struct TermDataPayload {
 #[serde(rename_all = "camelCase")]
 struct TermClosedPayload {
     session_id: String,
+    idle_timeout: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,16 +214,34 @@ fn detect_windows_prompt(buf: &[u8]) -> Option<WinPrompt> {
 }
 
 /// SSH 终端会话管理器
-#[derive(Default)]
 pub struct TerminalManager {
     sessions: Mutex<HashMap<String, mpsc::Sender<TermCommand>>>,
     last_sizes: Mutex<HashMap<String, (u32, u32)>>,
+    idle_timeout_minutes: watch::Sender<u32>,
 }
 
 impl TerminalManager {
+    pub fn new(idle_timeout_minutes: u32) -> Self {
+        Self {
+            sessions: Mutex::default(),
+            last_sizes: Mutex::default(),
+            idle_timeout_minutes: watch::Sender::new(idle_timeout_minutes),
+        }
+    }
+
+    pub fn set_idle_timeout(&self, minutes: u32) {
+        self.idle_timeout_minutes.send_if_modified(|current| {
+            if *current == minutes {
+                return false;
+            }
+            *current = minutes;
+            true
+        });
+    }
+
     /// 打开一个交互式 shell 会话，返回会话 ID
     pub async fn open(
-        &self,
+        self: &Arc<Self>,
         app: AppHandle,
         config: AppConfig,
         server_id: &str,
@@ -268,20 +287,25 @@ impl TerminalManager {
             .insert(session_id.clone(), command_tx);
 
         let task_session_id = session_id.clone();
+        let manager = Arc::downgrade(self);
+        let mut idle_settings = self.idle_timeout_minutes.subscribe();
         tokio::spawn(async move {
-            // conn 被移入任务持有，保证跳板链存活
-            let _conn = conn;
+            // 持有 SSH 连接及其跳板链，直到终端会话关闭。
             let mut channel = channel;
             let mut win_boot = if windows { Some(WinBoot::new()) } else { None };
             let mut sequence = 0u32;
             let mut pending_output = None;
+            let mut last_activity = tokio::time::Instant::now();
+            let mut idle_timeout = false;
             loop {
                 let boot_deadline = win_boot.as_ref().and_then(|boot| boot.deadline());
+                let idle_minutes = *idle_settings.borrow_and_update();
                 tokio::select! {
                     message = channel.wait(), if pending_output.is_none() => {
                         let mut inject = None;
                         match &message {
                             Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                                last_activity = tokio::time::Instant::now();
                                 sequence = sequence.wrapping_add(1);
                                 let payload = TermDataPayload {
                                     session_id: task_session_id.clone(),
@@ -307,9 +331,11 @@ impl TerminalManager {
                     command = command_rx.recv() => {
                         match command {
                             Some(TermCommand::Write(bytes)) => {
+                                last_activity = tokio::time::Instant::now();
                                 if channel.data(&bytes[..]).await.is_err() { break; }
                             }
                             Some(TermCommand::WriteRaw(bytes, reply)) => {
+                                last_activity = tokio::time::Instant::now();
                                 let result = channel.data(&bytes[..]).await.map_err(|error| error.to_string());
                                 let failed = result.is_err();
                                 let _ = reply.send(result);
@@ -325,10 +351,17 @@ impl TerminalManager {
                                 let _ = channel.window_change(new_cols, new_rows, 0, 0).await;
                             }
                             Some(TermCommand::Close) | None => {
-                                let _ = channel.close().await;
                                 break;
                             }
                         }
+                    }
+                    changed = idle_settings.changed() => {
+                        if changed.is_err() { break; }
+                    }
+                    _ = wait_for_idle(last_activity, idle_minutes), if pending_output.is_none() => {
+                        if *idle_settings.borrow() != idle_minutes { continue; }
+                        idle_timeout = true;
+                        break;
                     }
                     _ = async {
                         if let Some(deadline) = pending_output {
@@ -357,10 +390,17 @@ impl TerminalManager {
                 }
             }
             slots.close();
+            let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
+            drop(conn);
+            if let Some(manager) = manager.upgrade() {
+                manager.sessions.lock().await.remove(&task_session_id);
+                manager.last_sizes.lock().await.remove(&task_session_id);
+            }
             let _ = app.emit(
                 "term-closed",
                 TermClosedPayload {
-                    session_id: task_session_id.clone(),
+                    session_id: task_session_id,
+                    idle_timeout,
                 },
             );
         });
@@ -395,34 +435,54 @@ impl TerminalManager {
 
     /// 调整会话窗口大小（若尺寸未变则忽略，避免频繁触发 ConPTY 重绘）
     pub async fn resize(&self, session_id: &str, cols: u32, rows: u32) {
-        {
+        let sender = {
+            let sessions = self.sessions.lock().await;
+            let Some(sender) = sessions.get(session_id) else { return };
             let mut sizes = self.last_sizes.lock().await;
-            if let Some(&(last_cols, last_rows)) = sizes.get(session_id) {
-                if last_cols == cols && last_rows == rows {
-                    return;
-                }
+            if sizes.get(session_id) == Some(&(cols, rows)) {
+                return;
             }
             sizes.insert(session_id.to_string(), (cols, rows));
-        }
-        let sender = { self.sessions.lock().await.get(session_id).cloned() };
-        if let Some(sender) = sender {
-            let _ = sender.send(TermCommand::Resize(cols, rows)).await;
-        }
+            sender.clone()
+        };
+        let _ = sender.send(TermCommand::Resize(cols, rows)).await;
     }
 
     /// 关闭会话并移出管理器
     pub async fn close(&self, session_id: &str) {
-        self.last_sizes.lock().await.remove(session_id);
         let sender = { self.sessions.lock().await.remove(session_id) };
+        self.last_sizes.lock().await.remove(session_id);
         if let Some(sender) = sender {
             let _ = sender.send(TermCommand::Close).await;
         }
     }
 }
 
+async fn wait_for_idle(last_activity: tokio::time::Instant, minutes: u32) {
+    if minutes != 0 {
+        if let Some(deadline) = last_activity.checked_add(Duration::from_secs(u64::from(minutes) * 60)) {
+            tokio::time::sleep_until(deadline).await;
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{detect_windows_prompt, WinPrompt};
+    use super::{detect_windows_prompt, wait_for_idle, WinPrompt};
+    use std::time::Duration;
+    use tokio::time::{timeout, Instant};
+
+    #[tokio::test]
+    async fn terminal_idle_timeout_requires_enabled_limit_and_inactivity() {
+        let now = Instant::now();
+        let idle = now - Duration::from_secs(120);
+        let budget = Duration::from_millis(25);
+        assert!(timeout(budget, wait_for_idle(idle, 0)).await.is_err());
+        assert!(timeout(budget, wait_for_idle(idle, 1)).await.is_ok());
+        assert!(timeout(budget, wait_for_idle(now, 1)).await.is_err());
+    }
 
     #[test]
     fn detect_cmd_prompt() {

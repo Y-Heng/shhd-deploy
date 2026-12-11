@@ -3,6 +3,8 @@
 import { markRaw } from "vue";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { ElMessage } from "element-plus";
+import { defaultTerminalShortcuts, getTerminalShortcuts, terminalShortcutFromEvent } from "./terminalShortcuts";
 
 /** 创建带 FitAddon 的 xterm 实例（主窗口与弹出窗共用主题） */
 export function createSshTerminal() {
@@ -46,6 +48,54 @@ export function createSshTerminal() {
   const fitAddon = markRaw(new FitAddon());
   terminal.loadAddon(fitAddon);
   return { terminal, fitAddon };
+}
+
+export async function copyTerminalSelection(terminal: Terminal) {
+  const text = terminal.getSelection();
+  if (!text) {
+    ElMessage.warning("没有选中文本，未复制");
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    ElMessage.success("已复制终端文本");
+  } catch {
+    ElMessage.error("复制失败，请检查剪贴板权限");
+  }
+}
+
+export async function pasteTerminalClipboard(terminal: Terminal, canPaste: () => boolean, restoreFocus = false) {
+  if (!canPaste()) return;
+  try {
+    const text = await navigator.clipboard.readText();
+    if (!text || !canPaste()) return;
+    terminal.paste(text);
+    if (restoreFocus) terminal.focus();
+  } catch {
+    ElMessage.error("粘贴失败，请检查剪贴板权限");
+  }
+}
+
+export function bindTerminalClipboard(terminal: Terminal, canPaste: () => boolean) {
+  terminal.attachCustomKeyEventHandler((event) => {
+    if (event.type !== "keydown") return true;
+    const shortcut = terminalShortcutFromEvent(event);
+    if (!shortcut) return true;
+    const { copy, paste } = getTerminalShortcuts();
+    if (shortcut === copy) {
+      // Ctrl+C without a selection must still interrupt the remote process.
+      if (shortcut === defaultTerminalShortcuts.copy && !terminal.hasSelection()) return true;
+      event.preventDefault();
+      if (!event.repeat) void copyTerminalSelection(terminal);
+      return false;
+    }
+    if (shortcut === paste) {
+      event.preventDefault();
+      if (!event.repeat) void pasteTerminalClipboard(terminal, canPaste);
+      return false;
+    }
+    return true;
+  });
 }
 
 /** 从 URL hash 解析独立终端窗口参数；不是弹出窗则返回 null */

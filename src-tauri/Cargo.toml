@@ -1,6 +1,6 @@
 [package]
 name = "shhd-deploy"
-version = "0.1.6"
+version = "0.1.7"
 description = "胡桃部署运维工具：隧道 / 后端部署 / 前端部署 / Docker 部署"
 edition = "2021"
 
@@ -37,6 +37,9 @@ tempfile = "3"
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-process = "~2.3.1"
 tauri-plugin-updater = "~2.12.0"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61.3", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 # 减小体积、降低内存占用

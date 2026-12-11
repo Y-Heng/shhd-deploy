@@ -11,7 +11,7 @@ import "@xterm/xterm/css/xterm.css";
 import { api } from "../api";
 import SftpPanel from "../components/SftpPanel.vue";
 import ZmodemProgressBar from "../components/ZmodemProgressBar.vue";
-import { createSshTerminal } from "../sshTerminal";
+import { bindTerminalClipboard, createSshTerminal } from "../sshTerminal";
 import { createZmodemSession, type ZmodemProgress, type ZmodemSessionController } from "../zmodem";
 import { sftpTransfer } from "../composables/useSftpTransfer";
 import type { TermClosedPayload, TermDataPayload } from "../types";
@@ -80,6 +80,7 @@ onMounted(async () => {
   const created = createSshTerminal();
   terminal = created.terminal;
   fitAddon = created.fitAddon;
+  bindTerminalClipboard(terminal, () => !closed.value && panelMode.value === "terminal" && !!termHost.value?.isConnected);
   zmodem = createZmodemSession({
     sessionId: props.sessionId,
     terminal,
@@ -121,7 +122,8 @@ onMounted(async () => {
       if (event.payload.sessionId !== props.sessionId || closed.value) return;
       closed.value = true;
       zmodem?.dispose();
-      terminal?.write("\r\n\x1b[31m[会话已断开]\x1b[0m\r\n");
+      const reason = event.payload.idleTimeout ? "空闲超时，SSH 已自动断开" : "会话已断开";
+      terminal?.write(`\r\n\x1b[31m[${reason}]\x1b[0m\r\n`);
     })
   );
   window.addEventListener("resize", onWindowResize);

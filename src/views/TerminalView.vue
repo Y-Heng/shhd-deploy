@@ -15,7 +15,7 @@ import SystemInfoPanel from '../components/SystemInfoPanel.vue'
 import ZmodemProgressBar from '../components/ZmodemProgressBar.vue'
 import GripDots from '../components/GripDots.vue'
 import { dropPlaceByX, elementFromPointIgnoringDrag, isDropPlaceholder } from '../composables/groupedDragSort'
-import { createSshTerminal } from '../sshTerminal'
+import { bindTerminalClipboard, copyTerminalSelection, createSshTerminal, pasteTerminalClipboard } from '../sshTerminal'
 import { sftpTransfer } from '../composables/useSftpTransfer'
 import { createZmodemSession, type ZmodemProgress, type ZmodemSessionController } from '../zmodem'
 import type { AppConfig, QuickCommand, ServerConfig, TermClosedPayload, TermDataPayload } from '../types'
@@ -160,72 +160,6 @@ function syncSessionFlags() {
   syncConnectingSshServerIds(Array.from(connectingIds))
 }
 
-async function copySelection() {
-  const text = selectedTerminalText()
-  if (!text) {
-    ElMessage.warning('没有选中文本，未复制')
-    return
-  }
-  try {
-    await navigator.clipboard.writeText(text)
-    const preview = text.length > 48 ? `${text.slice(0, 48)}…` : text
-    ElMessage.success(`已复制：${preview}`)
-  } catch {
-    ElMessage.error('复制失败，请检查剪贴板权限')
-  }
-}
-
-function selectedTerminalText(): string {
-  const session = getActiveSession()
-  if (!session) return ''
-  return (session.terminal.getSelection() || '').replace(/\u00a0/g, ' ').trim()
-}
-
-async function pasteFromClipboard() {
-  const session = getActiveSession()
-  if (!session || session.closed) return
-  try {
-    const text = await navigator.clipboard.readText()
-    if (!text) return
-    session.terminal.paste(text)
-    session.terminal.focus()
-  } catch {
-    ElMessage.error('粘贴失败，请检查剪贴板权限')
-  }
-}
-
-function bindTerminalClipboard(terminal: Terminal) {
-  terminal.attachCustomKeyEventHandler(event => {
-    if (event.type !== 'keydown') return true
-    const key = event.key.toLowerCase()
-    const withCtrl = event.ctrlKey || event.metaKey
-
-    if (withCtrl && event.shiftKey && key === 'c') {
-      event.preventDefault()
-      copySelection()
-      return false
-    }
-    if (withCtrl && event.shiftKey && key === 'v') {
-      event.preventDefault()
-      pasteFromClipboard()
-      return false
-    }
-    if (withCtrl && !event.shiftKey && key === 'c') {
-      if (selectedTerminalText()) {
-        event.preventDefault()
-        copySelection()
-        return false
-      }
-    }
-    if (withCtrl && !event.shiftKey && key === 'v') {
-      event.preventDefault()
-      pasteFromClipboard()
-      return false
-    }
-    return true
-  })
-}
-
 function hideContextMenu() {
   contextMenuVisible.value = false
 }
@@ -239,12 +173,18 @@ function onTerminalContextMenu(event: MouseEvent) {
 
 function onContextCopy() {
   hideContextMenu()
-  copySelection()
+  const session = getActiveSession()
+  if (session) void copyTerminalSelection(session.terminal)
 }
 
 function onContextPaste() {
   hideContextMenu()
-  pasteFromClipboard()
+  const session = getActiveSession()
+  if (session) void pasteTerminalClipboard(session.terminal, () => canPasteInto(session), true)
+}
+
+function canPasteInto(session: TermSession) {
+  return !session.closed && !session.connecting && !session.popoutLabel && session.panelMode === 'terminal' && getActiveSession() === session
 }
 
 function fitActiveTerminal() {
@@ -300,7 +240,6 @@ async function openSessionForServer(serverId: string) {
 
   const uiId = `pending-${Date.now()}-${Math.random().toString(16).slice(2)}`
   const { terminal, fitAddon } = createSshTerminal()
-  bindTerminalClipboard(terminal)
   terminal.onData(data => {
     const current = sessions.value.find(item => item.uiId === uiId)
     if (!current || current.closed || current.connecting || !current.sessionId) return
@@ -340,6 +279,7 @@ async function openSessionForServer(serverId: string) {
     popoutLabel: '',
     panelMode: 'terminal'
   })
+  bindTerminalClipboard(terminal, () => canPasteInto(session))
   sessions.value.push(session)
   activeSessionId.value = uiId
   syncSessionFlags()
@@ -865,7 +805,8 @@ onMounted(async () => {
       session.closed = true
       session.zmodem?.dispose()
       session.connecting = false
-      session.terminal.write('\r\n\x1b[31m[会话已断开]\x1b[0m\r\n')
+      const reason = event.payload.idleTimeout ? '空闲超时，SSH 已自动断开' : '会话已断开'
+      session.terminal.write(`\r\n\x1b[31m[${reason}]\x1b[0m\r\n`)
       syncSessionFlags()
     })
   )

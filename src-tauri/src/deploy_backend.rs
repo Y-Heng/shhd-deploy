@@ -1,7 +1,7 @@
 //! 后端部署：校验产物、压缩上传中转、备机同步、滚动替换、健康检查与回滚。
 
 use crate::config::{
-    AppConfig, AuthConfig, BackendGroup, BackendProject, CopyMode, ServerConfig,
+    AppConfig, AuthConfig, BackendGroup, BackendProject, CopyMode, OsType, ServerConfig,
 };
 use crate::events::TaskLogger;
 use crate::ssh::{self, SshConnection};
@@ -217,6 +217,51 @@ fn win_join(base: &str, sub: &str) -> String {
     format!("{}\\{}", base.trim_end_matches('\\'), sub.trim_start_matches('\\'))
 }
 
+fn remote_join(os: OsType, base: &str, sub: &str) -> String {
+    match os {
+        OsType::Windows => win_join(base, sub),
+        OsType::Linux => format!("{}/{}", base.trim_end_matches('/'), sub),
+    }
+}
+
+fn require_linux_dir(value: &str, label: &str) -> Result<()> {
+    if !value.starts_with('/') || value.trim_matches('/').is_empty()
+        || value.contains(['\\', '\0', '\r', '\n'])
+        || value.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        bail!("{}必须是 Linux 绝对目录（如 /opt/myapp）: {}", label, value);
+    }
+    Ok(())
+}
+
+fn validate_linux_paths(group: &BackendGroup, projects: &[BackendProject], release_name: &str) -> Result<()> {
+    let valid_segment = |value: &str| !value.is_empty() && !matches!(value, "." | "..")
+        && !value.contains(['/', '\\', '\0', '\r', '\n']);
+    if !valid_segment(release_name) || projects.iter().any(|p| !valid_segment(&p.id) || p.id == "_upload") {
+        bail!("发布名称或项目 ID 不能作为 Linux 目录名");
+    }
+    require_linux_dir(&group.staging_dir, "中转目录")?;
+    require_linux_dir(&group.backup_dir, "备份目录")?;
+    let normalize = |path: &str| path.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("/");
+    let overlaps = |left: &str, right: &str| {
+        left == right || left.strip_prefix(right).is_some_and(|path| path.starts_with('/'))
+            || right.strip_prefix(left).is_some_and(|path| path.starts_with('/'))
+    };
+    let staging = normalize(&remote_join(OsType::Linux, &group.staging_dir, release_name));
+    let backup = normalize(&remote_join(OsType::Linux, &group.backup_dir, release_name));
+    if overlaps(&staging, &backup) {
+        bail!("中转目录和备份目录不能重叠");
+    }
+    for project in projects {
+        require_linux_dir(&project.remote_app_dir, "服务器应用目录")?;
+        let live = normalize(&project.remote_app_dir);
+        if overlaps(&live, &staging) || overlaps(&live, &backup) {
+            bail!("项目 {} 的应用目录与中转或备份目录重叠", project.name);
+        }
+    }
+    Ok(())
+}
+
 fn ps_single_quote(value: &str) -> String {
     value.replace('\'', "''")
 }
@@ -231,19 +276,21 @@ fn project_live_dir(project: &BackendProject) -> String {
     project.remote_app_dir.replace('/', "\\")
 }
 
-fn project_staging_dir(group: &BackendGroup, release_name: &str, project: &BackendProject) -> String {
-    project_pack_dir(&win_join(&group.staging_dir, release_name), project)
+fn project_staging_dir(os: OsType, group: &BackendGroup, release_name: &str, project: &BackendProject) -> String {
+    project_pack_dir(os, &remote_join(os, &group.staging_dir, release_name), project)
 }
 
-/// 替换前备份位置：负载组指定的备份目录 \ 发布名 \ 项目相对路径
-fn project_backup_dir(group: &BackendGroup, release_name: &str, project: &BackendProject) -> String {
-    project_pack_dir(&win_join(&group.backup_dir, release_name), project)
+/// 替换前备份位置：负载组指定的备份目录下，按发布名和项目区分
+fn project_backup_dir(os: OsType, group: &BackendGroup, release_name: &str, project: &BackendProject) -> String {
+    project_pack_dir(os, &remote_join(os, &group.backup_dir, release_name), project)
 }
 
 /// 中转/备份根目录下该项目的解压位置
-fn project_pack_dir(base: &str, project: &BackendProject) -> String {
-    let rel_path = relative_site_path(&project.remote_app_dir, &project.id);
-    win_join(base, &rel_path)
+fn project_pack_dir(os: OsType, base: &str, project: &BackendProject) -> String {
+    match os {
+        OsType::Windows => win_join(base, &relative_site_path(&project.remote_app_dir, &project.id)),
+        OsType::Linux => remote_join(os, base, &project.id),
+    }
 }
 
 fn parse_newer_than(raw: &Option<String>) -> Result<Option<std::time::SystemTime>> {
@@ -626,7 +673,7 @@ async fn upload_file(
         total_bytes as f64 / 1024.0 / 1024.0
     ));
 
-    if conn.jump_server.is_some() {
+    if conn.server.os == OsType::Windows && conn.jump_server.is_some() {
         logger.info(format!(
             "先传到跳板机，再内网拷到 {}（不走 Windows SFTP 公网逐包确认）",
             conn.server.name
@@ -780,9 +827,11 @@ async fn upload_file_once(
     Ok(())
 }
 
-/// 在 Windows 服务器上执行 PowerShell 脚本并要求成功
-async fn run_ps(conn: &SshConnection, script: &str, logger: &TaskLogger) -> Result<String> {
-    let command = ssh::powershell_command(script);
+async fn run_remote_script(conn: &SshConnection, script: &str, logger: &TaskLogger) -> Result<String> {
+    let command = match conn.server.os {
+        OsType::Windows => ssh::powershell_command(script),
+        OsType::Linux => ssh::shell_command(script),
+    };
     let mut line_callback = |line: &str| {
         if line.trim().is_empty() || ssh::is_clixml_noise(line) { return; }
         logger.info(format!("  [{}] {}", conn.server.name, line));
@@ -809,12 +858,17 @@ async fn health_check(
         logger.warn(format!("项目 {} 未配置健康检查地址，跳过", project.name));
         return Ok(());
     };
-    let escaped_url = url.replace('\'', "''");
-    let script = format!(
-        "try {{ Invoke-WebRequest -Uri '{}' -UseBasicParsing -TimeoutSec 10 | Out-Null; exit 0 }} catch {{ $statusCode = 0; try {{ $statusCode = [int]$_.Exception.Response.StatusCode }} catch {{}}; if ($statusCode -gt 0 -and $statusCode -lt 500) {{ exit 0 }} else {{ exit 1 }} }}",
-        escaped_url
-    );
-    let command = ssh::powershell_command(&script);
+    let command = match conn.server.os {
+        OsType::Windows => ssh::powershell_command(&format!(
+            "try {{ Invoke-WebRequest -Uri '{}' -UseBasicParsing -TimeoutSec 10 | Out-Null; exit 0 }} catch {{ $statusCode = 0; try {{ $statusCode = [int]$_.Exception.Response.StatusCode }} catch {{}}; if ($statusCode -gt 0 -and $statusCode -lt 500) {{ exit 0 }} else {{ exit 1 }} }}",
+            ps_single_quote(url)
+        )),
+        OsType::Linux => ssh::shell_command(&format!(
+            r#"status=$(curl --globoff --silent --show-error --output /dev/null --write-out '%{{http_code}}' --max-time 10 --url {}) || exit 1
+[ "$status" -ge 100 ] && [ "$status" -lt 500 ]"#,
+            ssh::sh_single_quote(url)
+        )),
+    };
 
     for attempt in 1..=project.health_check_retries.max(1) {
         let output = ssh::exec(conn, &command, None).await?;
@@ -845,7 +899,51 @@ async fn health_check(
     );
 }
 
-/// 在单台服务器上完成"停 IIS → 备份 → 替换 → 启动 IIS → 健康检查"
+fn linux_project_script(project: &BackendProject, inner: &str) -> String {
+    let fill = |script: &str| {
+        let script = script.replace("\r\n", "\n")
+            .replace("{appDir}", "\"$KURUMI_APP_DIR\"")
+            .replace("{appBin}", "\"$KURUMI_APP_DIR\"")
+            .replace("{projectName}", "\"$KURUMI_PROJECT_NAME\"");
+        ssh::sh_single_quote(&script)
+    };
+    let stop = fill(&project.stop_script);
+    let start = fill(&project.start_script);
+    let app_dir = ssh::sh_single_quote(project.remote_app_dir.trim_end_matches('/'));
+    let name = ssh::sh_single_quote(&project.name);
+    let inner = ssh::sh_single_quote(inner);
+    // Run each phase in a fresh shell so `-e` still applies when collecting its status.
+    format!(r#"export KURUMI_APP_DIR={app_dir} KURUMI_PROJECT_NAME={name}
+status=0
+sh -ec {stop} || status=$?
+if [ "$status" -eq 0 ]; then
+  sh -ec {inner} || status=$?
+fi
+sh -ec {start} || {{ start_status=$?; [ "$status" -ne 0 ] || status=$start_status; }}
+exit "$status""#)
+}
+
+fn linux_replace_script(project: &BackendProject, staging_dir: &str, backup_dir: &str) -> String {
+    let live = ssh::sh_single_quote(&project.remote_app_dir);
+    let staging = ssh::sh_single_quote(staging_dir);
+    let backup = ssh::sh_single_quote(backup_dir);
+    let inner = format!(r#"if [ -d {live} ]; then
+  mkdir -p -- {backup} || exit 2
+  cp -a -- {live}/. {backup}/ || exit 2
+fi
+mkdir -p -- {live} || exit 3
+cp -R -- {staging}/. {live}/ || exit 3"#);
+    format!("test -d {staging} || {{ echo '暂存目录不存在'; exit 4; }}\n{}", linux_project_script(project, &inner))
+}
+
+fn linux_rollback_script(project: &BackendProject, backup_dir: &str) -> String {
+    let live = ssh::sh_single_quote(&project.remote_app_dir);
+    let backup = ssh::sh_single_quote(backup_dir);
+    let inner = format!("mkdir -p -- {live} || exit 3\ncp -a -- {backup}/. {live}/ || exit 3");
+    format!("test -d {backup} || {{ echo '备份目录不存在'; exit 4; }}\n{}", linux_project_script(project, &inner))
+}
+
+/// 在单台服务器上停止项目服务、备份、替换、启动并检查健康状态
 async fn deploy_to_server(
     conn: &SshConnection,
     group: &BackendGroup,
@@ -853,9 +951,15 @@ async fn deploy_to_server(
     release_name: &str,
     logger: &TaskLogger,
 ) -> Result<()> {
+    let os = conn.server.os;
+    let staging_dir = project_staging_dir(os, group, release_name, project);
+    let backup_dir = project_backup_dir(os, group, release_name, project);
+    if os == OsType::Linux {
+        logger.info(format!("[{}] 部署 {}: 覆盖 {}", conn.server.name, project.name, project.remote_app_dir));
+        run_remote_script(conn, &linux_replace_script(project, &staging_dir, &backup_dir), logger).await?;
+        return health_check(conn, project, logger).await;
+    }
     let live_dir = project_live_dir(project);
-    let staging_dir = project_staging_dir(group, release_name, project);
-    let backup_dir = project_backup_dir(group, release_name, project);
 
     logger.info(format!(
         "[{}] 部署 {}: 覆盖 {}（不删除线上其它文件）",
@@ -894,7 +998,7 @@ if ($actionExit -eq 0) {{
             conn.server.name
         ));
     }
-    run_ps(conn, &script, logger).await?;
+    run_remote_script(conn, &script, logger).await?;
     health_check(conn, project, logger).await?;
     Ok(())
 }
@@ -988,16 +1092,37 @@ exit 0"#,
         remote_share_path = ps_single_quote(&remote_share_path),
     );
 
-    run_ps(source_conn, &script, logger).await?;
+    run_remote_script(source_conn, &script, logger).await?;
     Ok(())
 }
 
 /// 把单个项目的产物上传到某台服务器并解压到中转目录
-fn remote_upload_zip(staging_release: &str, project: &BackendProject) -> String {
-    win_join(
-        &win_join(staging_release, "_upload"),
+fn remote_upload_zip(os: OsType, staging_release: &str, project: &BackendProject) -> String {
+    remote_join(
+        os,
+        &remote_join(os, staging_release, "_upload"),
         &format!("{}.zip", project.id),
     )
+}
+
+fn linux_expand_script(remote_zip: &str, staging_dir: &str) -> String {
+    let zip = ssh::sh_single_quote(remote_zip);
+    let dest = ssh::sh_single_quote(staging_dir);
+    format!(r#"set -e
+zip={zip}
+dest={dest}
+tmp=$(mktemp -d -- "$dest.extract.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+if command -v unzip >/dev/null 2>&1; then
+  unzip -q "$zip" -d "$tmp"
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -m zipfile -e "$zip" "$tmp"
+else
+  echo '无法解压，请安装 unzip 或 python3'; exit 6
+fi
+rm -rf -- "$dest"
+mv -T -- "$tmp" "$dest"
+rm -f -- "$zip""#)
 }
 
 async fn expand_uploaded_zip(
@@ -1006,8 +1131,13 @@ async fn expand_uploaded_zip(
     staging_release: &str,
     logger: &TaskLogger,
 ) -> Result<()> {
-    let remote_zip = remote_upload_zip(staging_release, project);
-    let staging_dir = project_pack_dir(staging_release, project);
+    let os = conn.server.os;
+    let remote_zip = remote_upload_zip(os, staging_release, project);
+    let staging_dir = project_pack_dir(os, staging_release, project);
+    if os == OsType::Linux {
+        run_remote_script(conn, &linux_expand_script(&remote_zip, &staging_dir), logger).await?;
+        return Ok(());
+    }
     let expand_script = format!(
         r#"$ErrorActionPreference = 'Stop'
 if (Test-Path '{staging_dir}') {{ Remove-Item -LiteralPath '{staging_dir}' -Recurse -Force }}
@@ -1016,7 +1146,7 @@ Write-Output '解压完成 -> {staging_dir}'"#,
         staging_dir = staging_dir.replace('\'', "''"),
         remote_zip = remote_zip.replace('\'', "''"),
     );
-    run_ps(conn, &expand_script, logger).await?;
+    run_remote_script(conn, &expand_script, logger).await?;
     Ok(())
 }
 
@@ -1030,7 +1160,7 @@ async fn upload_and_expand(
     progress_span: f64,
     label: &str,
 ) -> Result<()> {
-    let remote_zip = remote_upload_zip(staging_release, project);
+    let remote_zip = remote_upload_zip(conn.server.os, staging_release, project);
     upload_file(
         conn,
         zip_path,
@@ -1084,6 +1214,16 @@ pub async fn run_backend_deploy(
         .map(|server_id| config.find_server(server_id).map(|server| server.clone()))
         .collect::<Result<Vec<_>>>()?;
     let first_server = servers[0].clone();
+    let os = first_server.os;
+    if servers.iter().any(|server| server.os != os) {
+        bail!("负载组 {} 内的服务器必须使用同一种操作系统", group.name);
+    }
+    if os == OsType::Linux {
+        if request.mode != DeployMode::Replace && copy_mode == CopyMode::Smb {
+            bail!("Linux 负载组请使用 SSH 上传 zip，SMB 同步仅支持 Windows");
+        }
+        validate_linux_paths(&group, &projects, &release_name)?;
+    }
 
     let mode_text = match request.mode {
         DeployMode::Full => "上传并替换",
@@ -1220,7 +1360,7 @@ pub async fn run_backend_deploy(
     std::fs::create_dir_all(&temp_dir)?;
     let mut zip_paths: Vec<(BackendProject, PathBuf)> = Vec::new();
     for project in &projects {
-        let zip_path = temp_dir.join(format!("{}.zip", project.id));
+        let zip_path = temp_dir.join(format!("{}.zip", uuid::Uuid::new_v4()));
         let zip_path_clone = zip_path.clone();
         let project_for_zip = project.clone();
         let extra = request
@@ -1262,7 +1402,7 @@ pub async fn run_backend_deploy(
     let first_conn = ssh::connect(&config, &first_server.id).await?;
     logger.success(format!("已连接 {}（{}）", first_server.name, ssh::describe_connection(&first_conn)));
 
-    let staging_release = win_join(&group.staging_dir, &release_name);
+    let staging_release = remote_join(os, &group.staging_dir, &release_name);
     let cleanup_script = format!(
         r#"$uploadDir = '{}'
 if (Test-Path $uploadDir) {{ Remove-Item -LiteralPath $uploadDir -Recurse -Force }}"#,
@@ -1270,7 +1410,7 @@ if (Test-Path $uploadDir) {{ Remove-Item -LiteralPath $uploadDir -Recurse -Force
     );
     let other_servers = &servers[1..];
 
-    if copy_mode == CopyMode::Upload && first_conn.jump_server.is_some() && !other_servers.is_empty() {
+    if os == OsType::Windows && copy_mode == CopyMode::Upload && first_conn.jump_server.is_some() && !other_servers.is_empty() {
         logger.info("采用 SSH 分发 zip：公网上传到跳板机一次，再内网拷到组内各 Windows，无需 D$");
         let upload_total = zip_paths.len() as f64;
         for (index, (project, zip_path)) in zip_paths.iter().enumerate() {
@@ -1321,13 +1461,13 @@ if (Test-Path $uploadDir) {{ Remove-Item -LiteralPath $uploadDir -Recurse -Force
                             &format!("上传 {} → {}", project.name, target.name),
                         )
                         .await?;
-                        let _ = run_ps(&conn, &cleanup_script, &logger).await;
+                        let _ = run_remote_script(&conn, &cleanup_script, &logger).await;
                     }
                     continue;
                 }
             };
 
-            let remote_zip = remote_upload_zip(&staging_release, project);
+            let remote_zip = remote_upload_zip(os, &staging_release, project);
             let fanout = async {
                 logger.info(format!("内网分发 {} -> {}", project.name, first_server.name));
                 ssh::copy_jump_payload_to_windows(&first_conn, &staging, &first_conn, &remote_zip).await?;
@@ -1342,7 +1482,7 @@ if (Test-Path $uploadDir) {{ Remove-Item -LiteralPath $uploadDir -Recurse -Force
                     logger.info(ssh::describe_connection(&conn));
                     ssh::copy_jump_payload_to_windows(&first_conn, &staging, &conn, &remote_zip).await?;
                     expand_uploaded_zip(&conn, project, &staging_release, &logger).await?;
-                    let _ = run_ps(&conn, &cleanup_script, &logger).await;
+                    let _ = run_remote_script(&conn, &cleanup_script, &logger).await;
                     logger.success(format!("{} 已同步到 {}", project.name, target.name));
                 }
                 Ok::<(), anyhow::Error>(())
@@ -1351,7 +1491,7 @@ if (Test-Path $uploadDir) {{ Remove-Item -LiteralPath $uploadDir -Recurse -Force
             ssh::cleanup_jump_payload(&first_conn, &staging).await;
             fanout?;
         }
-        let _ = run_ps(&first_conn, &cleanup_script, &logger).await;
+        let _ = run_remote_script(&first_conn, &cleanup_script, &logger).await;
     } else {
         let upload_total = zip_paths.len() as f64;
         for (index, (project, zip_path)) in zip_paths.iter().enumerate() {
@@ -1371,7 +1511,9 @@ if (Test-Path $uploadDir) {{ Remove-Item -LiteralPath $uploadDir -Recurse -Force
             )
             .await?;
         }
-        let _ = run_ps(&first_conn, &cleanup_script, &logger).await;
+        if os == OsType::Windows {
+            let _ = run_remote_script(&first_conn, &cleanup_script, &logger).await;
+        }
         check_cancel(&cancel)?;
 
         for (server_index, target) in other_servers.iter().enumerate() {
@@ -1399,7 +1541,9 @@ if (Test-Path $uploadDir) {{ Remove-Item -LiteralPath $uploadDir -Recurse -Force
                         )
                         .await?;
                     }
-                    let _ = run_ps(&conn, &cleanup_script, &logger).await;
+                    if os == OsType::Windows {
+                        let _ = run_remote_script(&conn, &cleanup_script, &logger).await;
+                    }
                 }
             }
         }
@@ -1528,6 +1672,13 @@ pub async fn run_rollback(
         .with_context(|| format!("找不到负载组: {}（配置可能已修改）", record.group_id))?
         .clone();
     let projects = selected_rollback_projects(&record, &group, project_ids)?;
+    let servers = record.server_ids.iter().map(|id| config.find_server(id)).collect::<Result<Vec<_>>>()?;
+    if servers.iter().any(|server| server.os == OsType::Linux) {
+        if servers.iter().any(|server| server.os == OsType::Windows) {
+            bail!("回滚目标服务器必须使用同一种操作系统");
+        }
+        validate_linux_paths(&group, &projects, &record.release_name)?;
+    }
     let project_names: Vec<&str> = projects.iter().map(|project| project.name.as_str()).collect();
     let is_partial = projects.len() < record.project_ids.len();
 
@@ -1539,9 +1690,8 @@ pub async fn run_rollback(
         project_names.join("、")
     ));
 
-    for (server_index, server_id) in record.server_ids.iter().enumerate() {
+    for (server_index, server) in servers.into_iter().enumerate() {
         check_cancel(&cancel)?;
-        let server = config.find_server(server_id)?.clone();
         logger.progress(
             10.0 + 80.0 * (server_index as f64 / record.server_ids.len() as f64),
             format!("回滚服务器 {}", server.name),
@@ -1549,8 +1699,14 @@ pub async fn run_rollback(
         let conn = ssh::connect(&config, &server.id).await?;
         for project in &projects {
             check_cancel(&cancel)?;
+            let backup_dir = project_backup_dir(server.os, &group, &record.release_name, project);
+            logger.info(format!("[{}] 回滚 {}", server.name, project.name));
+            if server.os == OsType::Linux {
+                run_remote_script(&conn, &linux_rollback_script(project, &backup_dir), &logger).await?;
+                health_check(&conn, project, &logger).await?;
+                continue;
+            }
             let live_dir = project_live_dir(project);
-            let backup_dir = project_backup_dir(&group, &record.release_name, project);
             let script = wrap_project_scripts(
                 project,
                 &format!(
@@ -1565,8 +1721,7 @@ else {{
                     live_dir = live_dir.replace('\'', "''"),
                 ),
             );
-            logger.info(format!("[{}] 回滚 {}", server.name, project.name));
-            run_ps(&conn, &script, &logger).await?;
+            run_remote_script(&conn, &script, &logger).await?;
             health_check(&conn, project, &logger).await?;
         }
         logger.success(format!("服务器 {} 回滚完成", server.name));
@@ -1581,4 +1736,29 @@ else {{
         project_names.join("、")
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_deploy_rejects_overlapping_or_invalid_paths() {
+        let mut group: BackendGroup = serde_json::from_value(serde_json::json!({
+            "id": "linux", "name": "Linux", "stagingDir": "/srv/stage/",
+            "backupDir": "/srv/backup", "projects": []
+        })).unwrap();
+        let project: BackendProject = serde_json::from_value(serde_json::json!({
+            "id": "web", "name": "Web", "localBinDir": "bin", "remoteAppDir": "/srv/app"
+        })).unwrap();
+        let projects = std::slice::from_ref(&project);
+        assert!(validate_linux_paths(&group, projects, "20261211-发布").is_ok());
+        assert!(validate_linux_paths(&group, projects, "../app").is_err());
+        group.backup_dir = "D:\\backup".into();
+        assert!(validate_linux_paths(&group, projects, "20261211-发布").is_err());
+        group.backup_dir = "/srv//stage".into();
+        assert!(validate_linux_paths(&group, projects, "20261211-发布").is_err());
+        group.backup_dir = "/srv/app".into();
+        assert!(validate_linux_paths(&group, projects, "20261211-发布").is_err());
+    }
 }

@@ -111,10 +111,10 @@ pub struct BackendProject {
     /// 每次重试间隔秒数
     #[serde(default = "default_health_delay")]
     pub health_check_delay_secs: u32,
-    /// 替换/回滚前执行的 PowerShell（空则看 stop_iis_before_replace）
+    /// 替换/回滚前执行的脚本（Windows 用 PowerShell，Linux 用 sh）
     #[serde(default)]
     pub stop_script: String,
-    /// 替换/回滚后执行的 PowerShell
+    /// 替换/回滚后执行的脚本
     #[serde(default)]
     pub start_script: String,
     /// 兼容旧配置：未写脚本时是否套用 IIS 默认方案
@@ -149,11 +149,11 @@ fn default_true() -> bool {
 pub enum CopyMode {
     /// 主服务器通过内网 SMB 共享复制到备服务器（需配置 D$）
     Smb,
-    /// SSH 分发 zip：公网上传一次到跳板机，再内网拷到各 Windows
+    /// SSH 分发 zip：Linux 逐台上传，Windows 可经跳板机内网分发
     Upload,
 }
 
-/// 后端负载组（一组同构 Windows 服务器，数量不限）
+/// 后端负载组（组内服务器使用同一种操作系统）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendGroup {
@@ -359,6 +359,9 @@ pub struct AppConfig {
     pub quick_commands: Vec<QuickCommand>,
     #[serde(default)]
     pub logging: LoggingConfig,
+    /// SSH 终端空闲断开时间（分钟，0 表示不自动断开）
+    #[serde(default)]
+    pub ssh_idle_timeout_minutes: u32,
     /// SFTP 公共远端快捷目录（所有服务器共用）
     #[serde(default = "default_sftp_shortcuts")]
     pub sftp_shortcuts: Vec<String>,
@@ -693,6 +696,7 @@ fn default_template() -> AppConfig {
         }],
         mcp: McpConfig::default(),
         logging: LoggingConfig::default(),
+        ssh_idle_timeout_minutes: 0,
         quick_commands: vec![
             QuickCommand {
                 id: "qc-ll".into(),

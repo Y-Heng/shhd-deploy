@@ -8,6 +8,7 @@ import type { AppConfig } from '../types'
 import HelpView from './HelpView.vue'
 import { useAppearance } from '../composables/useAppearance'
 import AboutCard from '../components/AboutCard.vue'
+import { defaultTerminalShortcuts, getTerminalShortcuts, saveTerminalShortcuts, terminalShortcutFromEvent, type TerminalShortcuts } from '../terminalShortcuts'
 
 const { appearanceMode, setAppearance } = useAppearance()
 
@@ -18,11 +19,49 @@ const mcpRunningPort = ref<number | null>(null)
 const targetScope = ref<'all' | 'custom'>('all')
 const logDirPath = ref('')
 const helpDialogVisible = ref(false)
+const sshIdleMinutes = ref<number | undefined>(0)
+const isWindows = navigator.userAgent.includes('Windows')
+const customDesktopIcon = ref(false)
+const savingDesktopIcon = ref(false)
+const savingSshIdle = ref(false)
+const terminalShortcuts = ref({ ...getTerminalShortcuts() })
+
+function recordTerminalShortcut(action: keyof TerminalShortcuts, event: KeyboardEvent) {
+  if (event.key === 'Tab' || event.key === 'Escape' || event.isComposing) return
+  event.preventDefault()
+  const shortcut = terminalShortcutFromEvent(event)
+  if (shortcut) terminalShortcuts.value[action] = shortcut
+}
+
+function applyTerminalShortcuts(value: TerminalShortcuts) {
+  if (value.copy === value.paste) {
+    ElMessage.warning('复制和粘贴快捷键不能相同')
+    return
+  }
+  if (value.paste === defaultTerminalShortcuts.copy) {
+    ElMessage.warning('Ctrl+C 用于终端中断，不能设为粘贴快捷键')
+    return
+  }
+  try {
+    saveTerminalShortcuts(value)
+    terminalShortcuts.value = { ...value }
+    ElMessage.success('终端快捷键已保存')
+  } catch {
+    ElMessage.error('保存终端快捷键失败')
+  }
+}
 
 onMounted(async () => {
   configPath.value = await api.getConfigPath()
   logDirPath.value = await api.getLogDir()
   await reloadConfig()
+  if (isWindows) {
+    try {
+      customDesktopIcon.value = await api.hasCustomDesktopIcon()
+    } catch (error) {
+      ElMessage.error(`读取桌面图标失败：${error}`)
+    }
+  }
 })
 
 /** 旧配置可能没有 logging 字段 */
@@ -34,11 +73,52 @@ function ensureLoggingConfig() {
 /** 从磁盘重载配置，并同步 MCP 运行状态 */
 async function reloadConfig() {
   config.value = await api.getConfig()
+  sshIdleMinutes.value = config.value.sshIdleTimeoutMinutes ?? 0
   ensureLoggingConfig()
   configText.value = JSON.stringify(config.value, null, 2)
   const mcp = config.value.mcp
   targetScope.value = mcp.allowedBackendGroupIds == null && mcp.allowedFrontendTargetIds == null && mcp.allowedDockerTargetIds == null ? 'all' : 'custom'
   mcpRunningPort.value = await api.getMcpStatus()
+}
+
+async function saveSshIdle() {
+  const minutes = sshIdleMinutes.value
+  if (minutes === undefined || !Number.isInteger(minutes) || minutes < 0 || minutes > 0xffffffff) {
+    ElMessage.warning('请输入非负整数分钟，0 表示不自动断开')
+    return
+  }
+  savingSshIdle.value = true
+  try {
+    await api.setSshIdleTimeout(minutes)
+    if (config.value) {
+      config.value.sshIdleTimeoutMinutes = minutes
+      configText.value = JSON.stringify(config.value, null, 2)
+    }
+    ElMessage.success('SSH 空闲设置已保存')
+  } catch (error) {
+    ElMessage.error(`保存 SSH 设置失败：${error}`)
+  } finally {
+    savingSshIdle.value = false
+  }
+}
+
+async function updateDesktopIcon(choose: boolean) {
+  savingDesktopIcon.value = true
+  try {
+    const path = choose ? await openDialog({
+      title: '选择桌面快捷方式图标',
+      filters: [{ name: 'Windows 图标', extensions: ['ico'] }],
+      multiple: false
+    }) : null
+    if (choose && typeof path !== 'string') return
+    await api.setDesktopIcon(typeof path === 'string' ? path : null)
+    customDesktopIcon.value = choose
+    ElMessage.success(choose ? '桌面快捷方式图标已更新' : '已恢复程序默认图标')
+  } catch (error) {
+    ElMessage.error(`桌面图标更新失败：${error}`)
+  } finally {
+    savingDesktopIcon.value = false
+  }
 }
 
 const permissionDescriptions: Record<string, string> = {
@@ -207,6 +287,44 @@ async function copyRecentLogs() {
       </el-form>
     </el-card>
 
+    <el-card class="ssh-card" shadow="never">
+      <template #header><b>SSH 终端</b></template>
+      <el-form label-width="130px" @submit.prevent="saveSshIdle">
+        <el-form-item label="空闲自动断开">
+          <el-input-number v-model="sshIdleMinutes" :min="0" :max="0xffffffff" :step="1" :precision="0" :disabled="savingSshIdle" />
+          <span class="form-hint">分钟（0 表示不自动断开）</span>
+          <el-button class="form-hint" type="primary" native-type="submit" :loading="savingSshIdle">保存 SSH 设置</el-button>
+        </el-form-item>
+        <div class="permission-description">连接闲置时每 15 秒发送一次 SSH 心跳。只有终端输入和输出会刷新空闲计时。保存后对已连接的终端生效。</div>
+      </el-form>
+      <el-divider />
+      <el-form label-width="130px" @submit.prevent="applyTerminalShortcuts(terminalShortcuts)">
+        <el-form-item label="复制快捷键">
+          <el-input :model-value="terminalShortcuts.copy" readonly style="width: 200px" @keydown="recordTerminalShortcut('copy', $event)" />
+        </el-form-item>
+        <el-form-item label="粘贴快捷键">
+          <el-input :model-value="terminalShortcuts.paste" readonly style="width: 200px" @keydown="recordTerminalShortcut('paste', $event)" />
+        </el-form-item>
+        <el-form-item>
+          <el-button type="primary" native-type="submit">保存快捷键</el-button>
+          <el-button @click="applyTerminalShortcuts(defaultTerminalShortcuts)">恢复默认快捷键</el-button>
+        </el-form-item>
+        <div class="permission-description">点击输入框后按下组合键，例如 Ctrl+Shift+C。快捷键保存在本机，主窗口和独立终端共用。</div>
+      </el-form>
+    </el-card>
+
+    <el-card v-if="isWindows" class="desktop-icon-card" shadow="never">
+      <template #header><b>桌面图标</b></template>
+      <el-form label-width="130px">
+        <el-form-item label="快捷方式图标">
+          <span>{{ customDesktopIcon ? '正在使用自定义图标' : '程序默认图标' }}</span>
+          <el-button style="margin-left: 12px" :disabled="savingDesktopIcon" @click="updateDesktopIcon(true)">选择 ICO 文件</el-button>
+          <el-button v-if="customDesktopIcon" :disabled="savingDesktopIcon" @click="updateDesktopIcon(false)">恢复默认</el-button>
+        </el-form-item>
+        <div class="permission-description">应用到 Windows 桌面的 KurumiDeploy 快捷方式，图标文件保存在本机。</div>
+      </el-form>
+    </el-card>
+
     <el-card class="mcp-card" shadow="never">
       <template #header>
         <div class="mcp-header">
@@ -342,7 +460,9 @@ async function copyRecentLogs() {
 .mcp-card {
   margin-bottom: 8px;
 }
-.appearance-card {
+.appearance-card,
+.desktop-icon-card,
+.ssh-card {
   margin-bottom: 8px;
 }
 .logging-card {

@@ -234,7 +234,7 @@ fn tool_definitions(permission: McpPermission) -> Vec<Value> {
         };
         tools.push(json!({
             "name": "backend_deploy",
-            "description": format!("后端部署：把本地发布产物部署到 Windows 负载组。{} 必填 groupId、releaseName（yyyyMMdd-功能名）。返回 taskId 后必须用 get_task_status 轮询，不要把启动成功当成部署成功。", mode_hint),
+            "description": format!("后端部署：把本地发布产物部署到 Linux 或 Windows 负载组。{} 必填 groupId、releaseName（yyyyMMdd-功能名）。返回 taskId 后必须用 get_task_status 轮询，不要把启动成功当成部署成功。", mode_hint),
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -129,6 +129,7 @@ fn client_config() -> Arc<client::Config> {
     Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(15)),
         keepalive_max: 3,
+        // 网络保活单独运行，终端空闲超时由终端会话处理。
         inactivity_timeout: None,
         // 加大窗口与单包，利于 RDP / 大流量转发
         window_size: 16 * 1024 * 1024,
@@ -551,7 +552,7 @@ pub async fn sftp_mkdir_all(sftp: &russh_sftp::client::SftpSession, path: &str) 
     Ok(())
 }
 
-fn sh_single_quote(value: &str) -> String {
+pub(crate) fn sh_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 

@@ -18,6 +18,7 @@ mod tunnel;
 mod window_chrome;
 mod sysinfo;
 mod zmodem_files;
+mod shortcut_icon;
 
 use config::AppConfig;
 use deploy_backend::{BackendDeployRequest, ProjectPackPreview, ReleaseRecord};
@@ -68,13 +69,16 @@ async fn save_config(
     state: State<'_, AppState>,
     config: AppConfig,
 ) -> Result<(), String> {
+    let mut current = state.config.write().await;
     config::save(&config).map_err(|error| {
         logger::append_log(&format!("save_config 失败: {}", error));
         error.to_string()
     })?;
     logger::set_enabled(config.logging.enabled);
     logger::append_log("save_config 成功");
-    *state.config.write().await = config;
+    state.terminals.set_idle_timeout(config.ssh_idle_timeout_minutes);
+    *current = config;
+    drop(current);
     // MCP 设置可能变化，重新应用
     state.mcp.apply(app).await;
     Ok(())
@@ -84,6 +88,19 @@ async fn save_config(
 #[tauri::command]
 fn get_config_path() -> String {
     config::config_file_path().to_string_lossy().to_string()
+}
+
+#[tauri::command]
+async fn set_ssh_idle_timeout(state: State<'_, AppState>, minutes: u32) -> Result<(), String> {
+    let mut config = state.config.write().await;
+    let previous = config.ssh_idle_timeout_minutes;
+    config.ssh_idle_timeout_minutes = minutes;
+    if let Err(error) = config::save(&config) {
+        config.ssh_idle_timeout_minutes = previous;
+        return Err(error.to_string());
+    }
+    state.terminals.set_idle_timeout(minutes);
+    Ok(())
 }
 
 /// 导出配置到指定路径
@@ -102,9 +119,11 @@ async fn import_config(state: State<'_, AppState>, path: String) -> Result<AppCo
         std::fs::read_to_string(&path).map_err(|error| format!("读取 {} 失败: {}", path, error))?;
     let imported: AppConfig =
         serde_json::from_str(&content).map_err(|error| format!("配置格式错误: {}", error))?;
+    let mut current = state.config.write().await;
     config::save(&imported).map_err(|error| error.to_string())?;
     logger::set_enabled(imported.logging.enabled);
-    *state.config.write().await = imported.clone();
+    state.terminals.set_idle_timeout(imported.ssh_idle_timeout_minutes);
+    *current = imported.clone();
     Ok(imported)
 }
 
@@ -144,7 +163,8 @@ async fn persist_detected_os(
     server_id: &str,
     detected: &str,
 ) -> Result<(), String> {
-    let mut config = state.config.read().await.clone();
+    let mut current = state.config.write().await;
+    let mut config = current.clone();
     let server = config
         .servers
         .iter_mut()
@@ -154,7 +174,7 @@ async fn persist_detected_os(
     if server.detected_os.as_deref() == Some(detected) { return Ok(()); }
     server.detected_os = Some(detected.to_string());
     config::save(&config).map_err(|error| error.to_string())?;
-    *state.config.write().await = config;
+    *current = config;
     Ok(())
 }
 
@@ -743,10 +763,11 @@ async fn set_logging_enabled(
     enabled: bool,
 ) -> Result<(), String> {
     logger::set_enabled(enabled);
-    let mut config = state.config.read().await.clone();
+    let mut current = state.config.write().await;
+    let mut config = current.clone();
     config.logging.enabled = enabled;
     config::save(&config).map_err(|error| error.to_string())?;
-    *state.config.write().await = config;
+    *current = config;
     if enabled {
         logger::append_log("诊断日志已启用");
     }
@@ -938,6 +959,7 @@ pub fn run() {
             env!("CARGO_PKG_VERSION")
         ));
     }
+    let terminals = Arc::new(TerminalManager::new(app_config.ssh_idle_timeout_minutes));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -945,7 +967,7 @@ pub fn run() {
         .manage(AppState {
             config: Arc::new(RwLock::new(app_config)),
             tunnels: Arc::new(TunnelManager::default()),
-            terminals: Arc::new(TerminalManager::default()),
+            terminals,
             tasks: Arc::new(Mutex::new(HashMap::new())),
             task_registry: Arc::new(TaskRegistry::default()),
             mcp: Arc::new(mcp::McpManager::default()),
@@ -1001,6 +1023,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            set_ssh_idle_timeout,
+            shortcut_icon::set_desktop_icon,
+            shortcut_icon::has_custom_desktop_icon,
             get_config_path,
             export_config,
             import_config,

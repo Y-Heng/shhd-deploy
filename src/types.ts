@@ -58,6 +58,7 @@ export interface TermDataPayload {
 /** 终端会话关闭事件 */
 export interface TermClosedPayload {
   sessionId: string;
+  idleTimeout: boolean;
 }
 
 /** 后端负载组里的一个项目（本地产物目录 ↔ 服务器应用目录） */
@@ -69,7 +70,7 @@ export interface BackendProject {
   healthCheckUrl?: string | null;
   healthCheckRetries: number;
   healthCheckDelaySecs: number;
-  /** 替换前停止脚本（PowerShell），空则按旧配置决定是否用 IIS 方案 */
+  /** 替换前停止脚本（Windows 用 PowerShell，Linux 用 sh） */
   stopScript?: string;
   /** 替换后启动脚本 */
   startScript?: string;
@@ -107,13 +108,13 @@ export interface ProjectPackPreview {
   tree: PackTreeNode[];
 }
 
-/** smb=主服务器 robocopy 到备机；upload=经跳板机 SSH 分发 zip */
+/** smb=Windows robocopy 到备机；upload=通过 SSH 分发 zip */
 export type CopyMode = "smb" | "upload";
 
 /** full=上传并替换；stage=仅上传中转；replace=从中转替换 */
 export type DeployMode = "full" | "stage" | "replace";
 
-/** 一组 Windows 负载：滚动发布、中转目录、备机同步方式 */
+/** 一组同系统的后端服务器：滚动发布、中转目录、备机同步方式 */
 export interface BackendGroup {
   id: string;
   name: string;
@@ -233,6 +234,7 @@ export interface AppConfig {
   mcp: McpConfig;
   quickCommands?: QuickCommand[];
   logging?: LoggingConfig;
+  sshIdleTimeoutMinutes?: number;
   /** SFTP 公共远端快捷目录 */
   sftpShortcuts?: string[];
   /** SFTP 公共本地快捷目录 */

@@ -15,6 +15,7 @@ import type {
   PackTreeNode,
   ProjectPackPreview,
   ReleaseRecord,
+  ServerConfig,
 } from "../types";
 import {
   IIS_START_SCRIPT,
@@ -55,6 +56,14 @@ const selectedGroup = computed<BackendGroup | null>(
       (group) => group.id === selectedGroupId.value
     ) ?? null
 );
+const groupOs = computed(() => {
+  const group = selectedGroup.value;
+  if (!group) return undefined;
+  return groupServerIds(group)
+    .map((id) => config.value?.servers.find((server) => server.id === id))
+    .find((server) => server !== undefined)?.os;
+});
+const isLinuxGroup = computed(() => groupOs.value === "linux");
 
 // 使用本地时间生成 yyyyMMdd 前缀；computed 保证跨天后自动更新
 const datePrefix = computed(() => {
@@ -138,6 +147,25 @@ function groupServerIds(group: BackendGroup): string[] {
   return ids;
 }
 
+function groupServerDisabled(server: ServerConfig) {
+  const group = selectedGroup.value;
+  return Boolean(group && groupOs.value && server.os !== groupOs.value && !groupServerIds(group).includes(server.id));
+}
+
+function updateGroupServers(ids: string[]) {
+  const group = selectedGroup.value;
+  if (!group) return;
+  group.serverIds = ids;
+  group.primaryServerId = null;
+  group.secondaryServerId = null;
+  if (isLinuxGroup.value) {
+    group.copyMode = "upload";
+  } else if (groupOs.value === "windows") {
+    group.stagingDir ||= "D:\\code\\sites\\devlop";
+    group.backupDir ||= "D:\\code\\sites\\backup";
+  }
+}
+
 function groupServerNames(group: BackendGroup): string {
   const names = groupServerIds(group).map((id) => serverNameById(id));
   return names.length > 0 ? names.join(" → ") : "未配置服务器";
@@ -193,7 +221,7 @@ async function startDeploy() {
       groupId: selectedGroupId.value,
       projectIds: selectedProjectIds.value,
       releaseName: releaseName.value,
-      copyMode: copyMode.value,
+      copyMode: isLinuxGroup.value ? "upload" : copyMode.value,
       mode: deployMode.value,
       previewPaths: Object.keys(previewPaths.value).length > 0 ? previewPaths.value : undefined,
       newerThan: deployMode.value === "replace" ? undefined : deployNewerThan.value || "",
@@ -508,6 +536,10 @@ const projectForm = reactive<BackendProject>({
 
 async function persistConfig() {
   if (!config.value) return;
+  if (isLinuxGroup.value && [selectedGroup.value?.stagingDir, selectedGroup.value?.backupDir].some((path) => !path?.startsWith("/"))) {
+    ElMessage.warning("请填写 Linux 绝对中转目录和备份目录");
+    return;
+  }
   await api.saveConfig(config.value);
   ElMessage.success("配置已保存");
 }
@@ -529,11 +561,11 @@ async function addGroup() {
     const newGroup: BackendGroup = {
       id: `group-${Date.now()}`,
       name,
-      serverIds: config.value.servers[0] ? [config.value.servers[0].id] : [],
+      serverIds: [],
       primaryServerId: null,
       secondaryServerId: null,
-      stagingDir: "D:\\code\\sites\\devlop",
-      backupDir: "D:\\code\\sites\\backup",
+      stagingDir: "",
+      backupDir: "",
       copyMode: "upload",
       projects: [],
     };
@@ -598,8 +630,8 @@ function openAddProject() {
     healthCheckUrl: "",
     healthCheckRetries: 10,
     healthCheckDelaySecs: 3,
-    stopScript: IIS_STOP_SCRIPT,
-    startScript: IIS_START_SCRIPT,
+    stopScript: isLinuxGroup.value ? "" : IIS_STOP_SCRIPT,
+    startScript: isLinuxGroup.value ? "" : IIS_START_SCRIPT,
     stopIisBeforeReplace: false,
     ...blankProjectExtra(),
   });
@@ -611,7 +643,7 @@ function openEditProject(project: BackendProject) {
   ignoreRuleDraft.value = "";
   whitelistRuleDraft.value = "";
   Object.assign(projectForm, JSON.parse(JSON.stringify(project)));
-  if (!projectForm.stopScript && !projectForm.startScript && projectForm.stopIisBeforeReplace !== false) {
+  if (!isLinuxGroup.value && !projectForm.stopScript && !projectForm.startScript && projectForm.stopIisBeforeReplace !== false) {
     projectForm.stopScript = IIS_STOP_SCRIPT;
     projectForm.startScript = IIS_START_SCRIPT;
   }
@@ -763,6 +795,10 @@ async function saveProject() {
   if (!config.value || !selectedGroup.value) return;
   if (!projectForm.name || !projectForm.localBinDir || !projectForm.remoteAppDir) {
     ElMessage.warning("名称、本地产物目录、服务器应用目录为必填");
+    return;
+  }
+  if (isLinuxGroup.value && !projectForm.remoteAppDir.startsWith("/")) {
+    ElMessage.warning("请填写 Linux 绝对应用目录，如 /opt/myapp");
     return;
   }
   const clone: BackendProject = JSON.parse(JSON.stringify(projectForm));
@@ -919,7 +955,8 @@ async function removeProject(project: BackendProject) {
           </el-form-item>
 
           <el-form-item v-if="deployMode !== 'replace'" label="备机同步方式">
-            <el-radio-group v-model="copyMode">
+            <span v-if="isLinuxGroup">通过 SSH 上传 zip 到各服务器</span>
+            <el-radio-group v-else v-model="copyMode">
               <el-radio value="upload">SSH 分发 zip（推荐，不需要 D$）</el-radio>
               <el-radio value="smb">内网 SMB 复制</el-radio>
             </el-radio-group>
@@ -1047,20 +1084,22 @@ async function removeProject(project: BackendProject) {
             <el-form-item label="组内服务器">
               <div style="width: 100%">
                 <el-select
-                  v-model="selectedGroup.serverIds"
+                  :model-value="selectedGroup.serverIds"
+                  @update:model-value="updateGroupServers"
                   multiple
                   style="width: 100%"
                   placeholder="选择该组的所有服务器（高峰期可多加几台）"
                 >
                   <el-option
-                    v-for="server in config.servers.filter((item) => item.os === 'windows')"
+                    v-for="server in config.servers"
                     :key="server.id"
-                    :label="server.name"
+                    :label="`${server.name} (${server.os === 'linux' ? 'Linux' : 'Windows'})`"
                     :value="server.id"
+                    :disabled="groupServerDisabled(server)"
                   />
                 </el-select>
                 <div class="form-hint" style="margin: 6px 0 0">
-                  第一台作为上传中转与滚动起点，其余通过内网从第一台同步；部署时按此顺序逐台替换，线上始终保留在服务的机器。可选任意台数。
+                  每组使用同一种操作系统，部署时按选择顺序逐台替换。要切换系统，请先移除组内现有服务器。
                 </div>
                 <div
                   v-if="selectedGroup.serverIds && selectedGroup.serverIds.length > 1"
@@ -1073,7 +1112,7 @@ async function removeProject(project: BackendProject) {
             <el-form-item label="中转目录">
               <el-input
                 v-model="selectedGroup.stagingDir"
-                placeholder="如 D:\code\sites\devlop"
+                :placeholder="isLinuxGroup ? '如 /opt/deploy/staging' : '如 D:\\code\\sites\\devlop'"
                 style="width: 420px"
               />
               <span class="form-hint">发布包上传解压位置（服务器上）</span>
@@ -1081,17 +1120,18 @@ async function removeProject(project: BackendProject) {
             <el-form-item label="备份目录">
               <el-input
                 v-model="selectedGroup.backupDir"
-                placeholder="如 D:\code\sites\backup"
+                :placeholder="isLinuxGroup ? '如 /opt/deploy/backup' : '如 D:\\code\\sites\\backup'"
                 style="width: 420px"
               />
               <span class="form-hint">替换前应用目录的备份位置（回滚数据源）</span>
             </el-form-item>
             <el-form-item label="备机同步">
-              <el-radio-group v-model="selectedGroup.copyMode">
+              <span v-if="isLinuxGroup">通过 SSH 上传 zip 到各服务器</span>
+              <el-radio-group v-else v-model="selectedGroup.copyMode">
                 <el-radio value="upload">SSH 分发 zip</el-radio>
                 <el-radio value="smb">内网 SMB 复制</el-radio>
               </el-radio-group>
-              <span class="form-hint">默认 SSH 分发 zip：只传压缩包，走跳板机内网拷到各 Windows，无需配置 D$。SMB 才需要管理共享。</span>
+              <span v-if="!isLinuxGroup" class="form-hint">默认 SSH 分发 zip：只传压缩包，走跳板机内网拷到各 Windows，无需配置 D$。SMB 才需要管理共享。</span>
             </el-form-item>
             <el-form-item>
               <el-button type="primary" @click="persistConfig">保存组配置</el-button>
@@ -1203,7 +1243,7 @@ async function removeProject(project: BackendProject) {
         <el-form-item label="服务器应用目录">
           <el-input
             v-model="projectForm.remoteAppDir"
-            placeholder="如 D:\code\sites\to\brand-service\admin"
+            :placeholder="isLinuxGroup ? '如 /opt/myapp' : '如 D:\\code\\sites\\to\\brand-service\\admin'"
           />
         </el-form-item>
         <el-form-item label="忽略规则">
@@ -1283,29 +1323,32 @@ async function removeProject(project: BackendProject) {
         </el-form-item>
         <el-form-item label="停止/启动脚本">
           <div class="script-toolbar">
-            <el-button size="small" @click="applyServicePreset('iis')">填入 IIS 方案</el-button>
-            <el-button size="small" @click="applyServicePreset('java')">填入 Java 方案</el-button>
+            <template v-if="!isLinuxGroup">
+              <el-button size="small" @click="applyServicePreset('iis')">填入 IIS 方案</el-button>
+              <el-button size="small" @click="applyServicePreset('java')">填入 Java 方案</el-button>
+            </template>
             <el-button size="small" @click="clearServiceScripts">清空</el-button>
           </div>
           <div class="form-hint" style="margin: 0 0 8px">
-            只停本项目关联的站点/程序池或 Windows 服务，不会停整个 IIS。Java 方案请把脚本里的服务名改成实际名称。占位符
+            <template v-if="isLinuxGroup">使用 sh，可填写服务启停命令。以下占位符会转义为完整参数，无需另加引号：</template>
+            <template v-else>只停本项目关联的站点/程序池或 Windows 服务，不会停整个 IIS。Java 方案请把脚本里的服务名改成实际名称。占位符</template>
             <code>{{ "{appDir}" }}</code>
             <code>{{ "{appBin}" }}</code>
             <code>{{ "{projectName}" }}</code>
-            部署时自动替换。不要写 exit，以免跳过启动脚本。
+            <template v-if="!isLinuxGroup">部署时自动替换。不要写 exit，以免跳过启动脚本。</template>
           </div>
           <el-input
             v-model="projectForm.stopScript"
             type="textarea"
             :autosize="{ minRows: 8, maxRows: 16 }"
-            placeholder="替换前停止脚本（PowerShell）"
+            :placeholder="isLinuxGroup ? '替换前停止脚本（sh，可选）' : '替换前停止脚本（PowerShell）'"
             class="script-textarea"
           />
           <el-input
             v-model="projectForm.startScript"
             type="textarea"
             :autosize="{ minRows: 6, maxRows: 12 }"
-            placeholder="替换后启动脚本（PowerShell）"
+            :placeholder="isLinuxGroup ? '替换后启动脚本（sh，可选）' : '替换后启动脚本（PowerShell）'"
             class="script-textarea"
             style="margin-top: 8px"
           />
