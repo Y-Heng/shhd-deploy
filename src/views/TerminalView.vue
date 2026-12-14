@@ -1109,8 +1109,9 @@ onUnmounted(() => {
 }
 
 .session-tab.active {
-  background: #1e1e2e;
+  background: var(--app-accent-dim);
   color: var(--term-text);
+  box-shadow: inset 0 -2px var(--app-accent);
 }
 
 .session-tab.active .session-dot {

@@ -151,6 +151,7 @@ onMounted(async () => {
 
 <template>
   <el-dialog
+    class="rz-upload-dialog"
     :model-value="true" title="选择上传文件" width="min(900px, calc(100vw - 32px))"
     align-center append-to-body :close-on-click-modal="false" :before-close="() => request.finish([])"
   >
@@ -207,19 +208,48 @@ onMounted(async () => {
     <template #footer>
       <div class="rz-footer">
         <span>{{ selected.size ? `已选 ${selected.size} 个文件` : '按住 Ctrl / ⌘ 或 Shift 可多选' }}</span>
-        <el-button type="primary" :disabled="loading || !selected.size" @click="confirm()">确定</el-button>
         <el-button @click="request.finish([])">取消</el-button>
+        <el-button type="primary" :disabled="loading || !selected.size" @click="confirm()">上传</el-button>
       </div>
     </template>
   </el-dialog>
 </template>
 
 <style scoped>
+:global(.el-dialog.rz-upload-dialog) {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 32px);
+  padding: 0;
+}
+:global(.rz-upload-dialog .el-dialog__header) {
+  flex: none;
+  padding: 11px 50px 11px 16px;
+}
+:global(.rz-upload-dialog .el-dialog__headerbtn) {
+  top: 4px;
+  right: 6px;
+  width: 36px;
+  height: 36px;
+}
+:global(.rz-upload-dialog .el-dialog__body) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 12px 16px;
+}
+:global(.rz-upload-dialog .el-dialog__footer) {
+  flex: none;
+  padding: 10px 16px;
+  background: var(--app-panel);
+}
 .rz-picker {
   display: grid;
   grid-template-columns: minmax(110px, 1fr) minmax(130px, 1.15fr) minmax(0, 2.35fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 8px;
-  height: min(372px, 55vh);
+  height: 420px;
+  min-height: 0;
   font-size: 13px;
   color: var(--app-text);
 }
@@ -227,11 +257,13 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
   border: 1px solid var(--app-border);
   background: var(--app-panel);
 }
 .rz-pane header {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 6px;
   min-height: 30px;
@@ -240,8 +272,17 @@ onMounted(async () => {
   background: var(--app-panel-2);
   font-weight: 600;
 }
-.rz-scroll { flex: 1; min-height: 0; overflow: auto; }
+.rz-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
 .rz-scroll :deep(.el-tree-node__content) { height: 24px; }
+.rz-scroll :deep(.el-tree-node.is-current > .el-tree-node__content) {
+  background: var(--app-accent-dim);
+  color: var(--app-text);
+}
 .rz-tree-label {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -264,9 +305,9 @@ onMounted(async () => {
   text-align: left;
   overflow-wrap: anywhere;
 }
-.rz-files { width: 100%; min-width: 320px; table-layout: fixed; border-collapse: collapse; text-align: left; }
+.rz-files { width: 100%; min-width: 320px; table-layout: fixed; border-spacing: 0; text-align: left; }
 .rz-files th, .rz-files td { padding: 3px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rz-files th { position: sticky; top: 0; background: var(--app-panel-2); border-bottom: 1px solid var(--app-border); }
+.rz-files th { position: sticky; top: 0; z-index: 1; background: var(--app-panel-2); border-bottom: 1px solid var(--app-border); }
 .rz-files th:nth-child(2) { width: 62px; }
 .rz-files th:nth-child(3) { width: 65px; }
 .rz-files th:nth-child(4) { width: 108px; }
@@ -277,10 +318,16 @@ onMounted(async () => {
 .rz-files tr:focus-visible, .rz-recent button:focus-visible { outline: 1px solid var(--app-accent); outline-offset: -1px; }
 .rz-empty, .rz-error { display: block; padding: 8px; }
 .rz-empty, .rz-footer span { color: var(--app-muted); }
-.rz-error { margin: 4px 0 0; color: var(--el-color-danger); }
+.rz-error {
+  flex: none;
+  max-height: 3.5em;
+  overflow: auto;
+  margin: 4px 0 0;
+  color: var(--el-color-danger);
+}
 .rz-footer { display: flex; align-items: center; gap: 8px; }
-.rz-footer span { margin-right: auto; font-size: 12px; }
-.rz-footer :deep(.el-button + .el-button) { margin-left: 0; }
+.rz-footer span { flex: 1; min-width: 0; font-size: 12px; text-align: left; }
+.rz-footer .el-button { flex: none; min-width: 72px; margin-left: 0; }
 @media (max-width: 620px) {
   .rz-picker { grid-template-columns: minmax(100px, 1fr) minmax(0, 2fr); grid-template-rows: 92px minmax(0, 1fr); }
   .rz-recent { grid-column: 1 / -1; }
