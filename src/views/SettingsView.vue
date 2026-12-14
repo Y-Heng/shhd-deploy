@@ -20,8 +20,7 @@ const targetScope = ref<'all' | 'custom'>('all')
 const logDirPath = ref('')
 const helpDialogVisible = ref(false)
 const sshIdleMinutes = ref<number | undefined>(0)
-const sshKeepaliveWhenIdle = ref(true)
-const forceSshKeepalive = computed(() => (sshIdleMinutes.value ?? 0) > 0)
+const sshKeepaliveWhenIdle = ref(false)
 const isWindows = navigator.userAgent.includes('Windows')
 const customDesktopIcon = ref(false)
 const savingDesktopIcon = ref(false)
@@ -76,7 +75,7 @@ function ensureLoggingConfig() {
 async function reloadConfig() {
   config.value = await api.getConfig()
   sshIdleMinutes.value = config.value.sshIdleTimeoutMinutes ?? 0
-  sshKeepaliveWhenIdle.value = config.value.sshKeepaliveWhenIdle ?? true
+  sshKeepaliveWhenIdle.value = config.value.sshKeepaliveWhenIdle ?? false
   ensureLoggingConfig()
   configText.value = JSON.stringify(config.value, null, 2)
   const mcp = config.value.mcp
@@ -298,16 +297,14 @@ async function copyRecentLogs() {
           <el-input-number v-model="sshIdleMinutes" :min="0" :max="0xffffffff" :step="1" :precision="0" :disabled="savingSshIdle" />
           <span class="form-hint">分钟（0 表示不自动断开）</span>
         </el-form-item>
-        <el-form-item label="SSH 心跳">
-          <el-switch
-            :model-value="forceSshKeepalive || sshKeepaliveWhenIdle"
-            :disabled="savingSshIdle || forceSshKeepalive"
-            @change="sshKeepaliveWhenIdle = $event === true"
-          />
-          <span class="form-hint">{{ forceSshKeepalive ? '强制开启 · 每 30 秒' : '开启时每 30 秒发送协议心跳' }}</span>
-          <el-button class="form-hint" type="primary" native-type="submit" :loading="savingSshIdle">保存 SSH 设置</el-button>
+        <el-form-item v-if="sshIdleMinutes === 0" label="SSH 心跳">
+          <el-switch v-model="sshKeepaliveWhenIdle" :disabled="savingSshIdle" />
+          <span class="form-hint">开启时每 30 秒发送协议心跳</span>
         </el-form-item>
-        <div class="permission-description">空闲时限保存后立即生效，心跳设置在重新连接后生效。协议心跳不会刷新客户端空闲计时。</div>
+        <el-form-item>
+          <el-button class="ssh-save-button" type="primary" native-type="submit" :loading="savingSshIdle">保存 SSH 设置</el-button>
+        </el-form-item>
+        <div class="permission-description">空闲时限保存后立即生效，心跳设置在重新连接后生效。协议心跳只保活连接，不会阻止远端 Shell 空闲登出。</div>
       </el-form>
       <el-divider />
       <el-form label-width="130px" @submit.prevent="applyTerminalShortcuts(terminalShortcuts)">
@@ -479,6 +476,15 @@ async function copyRecentLogs() {
 }
 .logging-card {
   margin-bottom: 8px;
+}
+.ssh-save-button {
+  --el-button-text-color: #fff;
+  --el-button-bg-color: #14714a;
+  --el-button-border-color: #14714a;
+  --el-button-hover-bg-color: #197c51;
+  --el-button-hover-border-color: #197c51;
+  --el-button-active-bg-color: #12633f;
+  --el-button-active-border-color: #12633f;
 }
 .mcp-header {
   display: flex;

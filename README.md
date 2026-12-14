@@ -99,15 +99,14 @@ npm run tauri build  # 打包生成安装程序
 
 在「设置」中可手动检查更新。「自动下载更新」默认开启，应用启动时会检查并下载，退出应用安装前仍需确认。已手动关闭的设置会保留。`v0.1.1` 及更早版本需先手动安装新版。未提供当前平台安装包时，请到发布页查看可用下载。
 
-发布时将原更新签名私钥的**路径**设置为 `TAURI_SIGNING_PRIVATE_KEY`（有密码时同时设置 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`），再执行 `npm run build:release -- -- --locked`。私钥不能提交到 Git，且后续发布必须沿用同一把私钥。
+**Windows x64 一键发布**
 
-在 GitHub 创建对应的 `v<版本号>` Release 草稿，上传安装包、签名和下列命令生成的 `latest.json`；全部上传后，再将该 Release 公开并设为最新发布：
+- 首次配置：安装依赖和 GitHub CLI，执行 `gh auth login`。将原更新签名私钥的**路径**设为 `TAURI_SIGNING_PRIVATE_KEY`；有密码时设置 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥不能提交到 Git，后续发布沿用同一把私钥。
+- 每次发版：在 `src/releaseNotes.json` 首条填写新版本和更新内容，运行 `npm run release:prepare` 同步版本号，再把改动提交并推送到 GitHub 默认分支。
+- 执行 `npm run release -- --publish`：签名打包、生成 `latest.json`、上传附件并公开为最新发布。只想创建草稿则运行 `npm run release`；脚本不会覆盖已有标签或 Release，草稿核对后可在 GitHub 公开。
+- 发布后让 AI 只运行 `npm run --silent release:check`：只读校验 GitHub 附件、版本和更新清单，不重跑构建。
 
-```powershell
-npm run update:manifest -- windows-x86_64 src-tauri/target/release/bundle/nsis/KurumiDeploy_<版本号>_x64-setup.exe
-```
-
-同一版本发布多个平台时，一次传入多组「平台 安装包路径」。macOS 的更新包是签名的 `.app.tar.gz`，不是 `.dmg`。
+其他平台仍可手动使用 `npm run build:release -- -- --locked` 和 `npm run update:manifest -- <平台> <签名安装包路径>`；同一版本有多个平台时，一次传入多组参数。macOS 的更新包是签名的 `.app.tar.gz`，不是 `.dmg`。
 
 ### macOS 补充说明
 

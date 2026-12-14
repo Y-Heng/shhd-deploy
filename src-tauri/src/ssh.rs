@@ -233,7 +233,7 @@ pub async fn connect(config: &AppConfig, server_id: &str) -> Result<SshConnectio
 }
 
 fn terminal_keepalive(minutes: u32, enabled_when_no_timeout: bool) -> Option<Duration> {
-    (minutes > 0 || enabled_when_no_timeout).then_some(Duration::from_secs(30))
+    (minutes == 0 && enabled_when_no_timeout).then_some(Duration::from_secs(30))
 }
 
 pub async fn connect_terminal(
@@ -785,14 +785,16 @@ pub async fn upload_through_jump(
 #[cfg(test)]
 mod tests {
     use super::{jump_intranet_copy_script, terminal_keepalive};
+    use crate::config::AppConfig;
     use std::time::Duration;
 
     #[test]
-    fn terminal_keepalive_is_optional_only_without_idle_timeout() {
-        assert_eq!(terminal_keepalive(0, false), None);
-        let interval = Some(Duration::from_secs(30));
-        assert_eq!(terminal_keepalive(0, true), interval);
-        assert_eq!(terminal_keepalive(5, false), interval);
+    fn terminal_keepalive_is_opt_in_and_disabled_with_idle_timeout() {
+        let default: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(terminal_keepalive(default.ssh_idle_timeout_minutes, default.ssh_keepalive_when_idle), None);
+        assert_eq!(terminal_keepalive(0, true), Some(Duration::from_secs(30)));
+        assert_eq!(terminal_keepalive(5, false), None);
+        assert_eq!(terminal_keepalive(5, true), None);
     }
 
     fn sample_script() -> String {
