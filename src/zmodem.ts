@@ -1,8 +1,9 @@
 import protocol from 'zmodem.js/src/zmodem.js';
 import type { Terminal } from '@xterm/xterm';
 import { Resource } from '@tauri-apps/api/core';
-import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
+import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { api } from './api';
+import { pickRzUploadFiles } from './rzUploadPicker';
 
 export interface ZmodemProgress {
   direction: 'upload' | 'download';
@@ -255,10 +256,9 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
   async function upload(run: Active) {
     await api.restoreMouseCursor().catch(() => {});
     run.stop.signal.throwIfAborted();
-    const selected = await openDialog({ title: '选择要上传的文件（rz）', multiple: true });
+    const paths = await pickRzUploadFiles(run.stop.signal);
     run.stop.signal.throwIfAborted();
-    if (!selected?.length) return finish(run, '已取消上传', true);
-    const paths = Array.isArray(selected) ? selected : [selected];
+    if (!paths.length) return finish(run, '已取消上传', true);
 
     for (const [index, path] of paths.entries()) {
       const name = basename(path) || 'upload.bin';

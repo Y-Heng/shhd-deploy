@@ -125,9 +125,9 @@ pub fn describe_connection(conn: &SshConnection) -> String {
     }
 }
 
-fn client_config() -> Arc<client::Config> {
+fn client_config(keepalive_interval: Option<Duration>) -> Arc<client::Config> {
     Arc::new(client::Config {
-        keepalive_interval: Some(Duration::from_secs(15)),
+        keepalive_interval,
         keepalive_max: 3,
         // 网络保活单独运行，终端空闲超时由终端会话处理。
         inactivity_timeout: None,
@@ -229,14 +229,29 @@ pub fn explain_connect_error(error: &anyhow::Error, server: &ServerConfig) -> St
 /// 建立到目标服务器的连接；jump_server_id 存在时递归先连跳板机，
 /// 再在跳板机上开 direct-tcpip 通道抵达目标
 pub async fn connect(config: &AppConfig, server_id: &str) -> Result<SshConnection> {
-    connect_inner(config, server_id, 0, None).await
+    connect_inner(config, server_id, 0, None, Some(Duration::from_secs(15))).await
 }
 
-pub async fn connect_terminal(config: &AppConfig, server_id: &str, slots: Arc<tokio::sync::Semaphore>) -> Result<SshConnection> {
-    connect_inner(config, server_id, 0, Some(slots)).await
+fn terminal_keepalive(minutes: u32, enabled_when_no_timeout: bool) -> Option<Duration> {
+    (minutes > 0 || enabled_when_no_timeout).then_some(Duration::from_secs(30))
 }
 
-async fn connect_inner(config: &AppConfig, server_id: &str, depth: u8, terminal_slots: Option<Arc<tokio::sync::Semaphore>>) -> Result<SshConnection> {
+pub async fn connect_terminal(
+    config: &AppConfig,
+    server_id: &str,
+    slots: Arc<tokio::sync::Semaphore>,
+) -> Result<SshConnection> {
+    let interval = terminal_keepalive(config.ssh_idle_timeout_minutes, config.ssh_keepalive_when_idle);
+    connect_inner(config, server_id, 0, Some(slots), interval).await
+}
+
+async fn connect_inner(
+    config: &AppConfig,
+    server_id: &str,
+    depth: u8,
+    terminal_slots: Option<Arc<tokio::sync::Semaphore>>,
+    keepalive_interval: Option<Duration>,
+) -> Result<SshConnection> {
     if depth > 4 {
         bail!("跳板机链过深或存在循环引用");
     }
@@ -254,7 +269,7 @@ async fn connect_inner(config: &AppConfig, server_id: &str, depth: u8, terminal_
                     bail!("{}", explain_connect_error(&error, &server));
                 }
             };
-            let handle = match client::connect_stream(client_config(), stream, handler).await {
+            let handle = match client::connect_stream(client_config(keepalive_interval), stream, handler).await {
                 Ok(value) => value,
                 Err(error) => {
                     bail!("{}", explain_connect_error(&anyhow!("{}", error), &server));
@@ -263,7 +278,7 @@ async fn connect_inner(config: &AppConfig, server_id: &str, depth: u8, terminal_
             (handle, Vec::new(), None)
         }
         Some(jump_id) => {
-            let jump_conn = Box::pin(connect_inner(config, jump_id, depth + 1, None)).await?;
+            let jump_conn = Box::pin(connect_inner(config, jump_id, depth + 1, None, keepalive_interval)).await?;
             let jump_server = jump_conn.server.clone();
             let channel = jump_conn
                 .handle
@@ -280,7 +295,7 @@ async fn connect_inner(config: &AppConfig, server_id: &str, depth: u8, terminal_
                         &server
                     ))
                 })?;
-            let handle = client::connect_stream(client_config(), channel.into_stream(), handler)
+            let handle = client::connect_stream(client_config(keepalive_interval), channel.into_stream(), handler)
                 .await
                 .map_err(|error| {
                     anyhow!(explain_connect_error(
@@ -769,7 +784,16 @@ pub async fn upload_through_jump(
 
 #[cfg(test)]
 mod tests {
-    use super::jump_intranet_copy_script;
+    use super::{jump_intranet_copy_script, terminal_keepalive};
+    use std::time::Duration;
+
+    #[test]
+    fn terminal_keepalive_is_optional_only_without_idle_timeout() {
+        assert_eq!(terminal_keepalive(0, false), None);
+        let interval = Some(Duration::from_secs(30));
+        assert_eq!(terminal_keepalive(0, true), interval);
+        assert_eq!(terminal_keepalive(5, false), interval);
+    }
 
     fn sample_script() -> String {
         jump_intranet_copy_script(

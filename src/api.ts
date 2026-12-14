@@ -20,7 +20,8 @@ export const api = {
   getConfig: () => invoke<AppConfig>("get_config"),
   /** 保存配置并热更新 */
   saveConfig: (config: AppConfig) => invoke<void>("save_config", { config }),
-  setSshIdleTimeout: (minutes: number) => invoke<void>("set_ssh_idle_timeout", { minutes }),
+  setSshIdleTimeout: (minutes: number, keepaliveWhenIdle: boolean) =>
+    invoke<void>("set_ssh_idle_timeout", { minutes, keepaliveWhenIdle }),
   setDesktopIcon: (path: string | null) => invoke<void>("set_desktop_icon", { path }),
   hasCustomDesktopIcon: () => invoke<boolean>("has_custom_desktop_icon"),
   getConfigPath: () => invoke<string>("get_config_path"),

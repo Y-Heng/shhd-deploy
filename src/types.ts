@@ -235,6 +235,7 @@ export interface AppConfig {
   quickCommands?: QuickCommand[];
   logging?: LoggingConfig;
   sshIdleTimeoutMinutes?: number;
+  sshKeepaliveWhenIdle?: boolean;
   /** SFTP 公共远端快捷目录 */
   sftpShortcuts?: string[];
   /** SFTP 公共本地快捷目录 */

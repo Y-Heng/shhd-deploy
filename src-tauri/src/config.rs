@@ -362,6 +362,9 @@ pub struct AppConfig {
     /// SSH 终端空闲断开时间（分钟，0 表示不自动断开）
     #[serde(default)]
     pub ssh_idle_timeout_minutes: u32,
+    /// 空闲自动断开为 0 时，是否启用 SSH 协议心跳
+    #[serde(default = "default_true")]
+    pub ssh_keepalive_when_idle: bool,
     /// SFTP 公共远端快捷目录（所有服务器共用）
     #[serde(default = "default_sftp_shortcuts")]
     pub sftp_shortcuts: Vec<String>,
@@ -697,6 +700,7 @@ fn default_template() -> AppConfig {
         mcp: McpConfig::default(),
         logging: LoggingConfig::default(),
         ssh_idle_timeout_minutes: 0,
+        ssh_keepalive_when_idle: true,
         quick_commands: vec![
             QuickCommand {
                 id: "qc-ll".into(),

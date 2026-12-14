@@ -91,12 +91,17 @@ fn get_config_path() -> String {
 }
 
 #[tauri::command]
-async fn set_ssh_idle_timeout(state: State<'_, AppState>, minutes: u32) -> Result<(), String> {
+async fn set_ssh_idle_timeout(
+    state: State<'_, AppState>,
+    minutes: u32,
+    keepalive_when_idle: bool,
+) -> Result<(), String> {
     let mut config = state.config.write().await;
-    let previous = config.ssh_idle_timeout_minutes;
+    let previous = (config.ssh_idle_timeout_minutes, config.ssh_keepalive_when_idle);
     config.ssh_idle_timeout_minutes = minutes;
+    config.ssh_keepalive_when_idle = keepalive_when_idle;
     if let Err(error) = config::save(&config) {
-        config.ssh_idle_timeout_minutes = previous;
+        (config.ssh_idle_timeout_minutes, config.ssh_keepalive_when_idle) = previous;
         return Err(error.to_string());
     }
     state.terminals.set_idle_timeout(minutes);
@@ -624,8 +629,11 @@ fn list_local_drives() -> Result<Vec<local_fs::LocalDirEntry>, String> {
 
 /// 列举本机目录
 #[tauri::command]
-fn list_local_dir(path: String) -> Result<Vec<local_fs::LocalDirEntry>, String> {
-    local_fs::list_local_dir(&path).map_err(|error| format!("{:#}", error))
+async fn list_local_dir(path: String) -> Result<Vec<local_fs::LocalDirEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || local_fs::list_local_dir(&path))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("{:#}", error))
 }
 
 /// 列举远端 SFTP 目录
