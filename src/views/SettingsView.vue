@@ -21,10 +21,12 @@ const logDirPath = ref('')
 const helpDialogVisible = ref(false)
 const sshIdleMinutes = ref<number | undefined>(0)
 const sshKeepaliveWhenIdle = ref(false)
+const sshSudoEnabled = ref(false)
 const isWindows = navigator.userAgent.includes('Windows')
 const customDesktopIcon = ref(false)
 const savingDesktopIcon = ref(false)
 const savingSshIdle = ref(false)
+const savingSshSudo = ref(false)
 const terminalShortcuts = ref({ ...getTerminalShortcuts() })
 
 function recordTerminalShortcut(action: keyof TerminalShortcuts, event: KeyboardEvent) {
@@ -76,6 +78,7 @@ async function reloadConfig() {
   config.value = await api.getConfig()
   sshIdleMinutes.value = config.value.sshIdleTimeoutMinutes ?? 0
   sshKeepaliveWhenIdle.value = config.value.sshKeepaliveWhenIdle ?? false
+  sshSudoEnabled.value = config.value.sshSudoEnabled ?? false
   ensureLoggingConfig()
   configText.value = JSON.stringify(config.value, null, 2)
   const mcp = config.value.mcp
@@ -102,6 +105,26 @@ async function saveSshIdle() {
     ElMessage.error(`保存 SSH 设置失败：${error}`)
   } finally {
     savingSshIdle.value = false
+  }
+}
+
+/** 切换「命令使用 sudo」开关：立即生效并落盘 */
+async function updateSshSudo(value: boolean | string | number) {
+  const enabled = value === true
+  savingSshSudo.value = true
+  try {
+    await api.setSshSudo(enabled)
+    sshSudoEnabled.value = enabled
+    if (config.value) {
+      config.value.sshSudoEnabled = enabled
+      configText.value = JSON.stringify(config.value, null, 2)
+    }
+    ElMessage.success(enabled ? '已开启 sudo 提权，后续命令均以 root 执行' : '已关闭 sudo 提权')
+  } catch (error) {
+    sshSudoEnabled.value = !enabled
+    ElMessage.error(`保存失败：${error}`)
+  } finally {
+    savingSshSudo.value = false
   }
 }
 
@@ -305,6 +328,14 @@ async function copyRecentLogs() {
           <el-button class="ssh-save-button" type="primary" native-type="submit" :loading="savingSshIdle">保存 SSH 设置</el-button>
         </el-form-item>
         <div class="permission-description">空闲时限保存后立即生效，心跳设置在重新连接后生效。协议心跳只保活连接，不会阻止远端 Shell 空闲登出。</div>
+      </el-form>
+      <el-divider />
+      <el-form label-width="130px">
+        <el-form-item label="命令使用 sudo">
+          <el-switch :model-value="sshSudoEnabled" :loading="savingSshSudo" @change="updateSshSudo" />
+          <span class="form-hint">开启后所有远端命令以 sudo 提权执行（立即生效）</span>
+        </el-form-item>
+        <div class="permission-description">仅对 Linux 服务器生效：非交互命令自动用登录密码提权（sudo -S），交互终端直接进入 root shell。Windows 服务器不受影响；私钥登录需目标机已配置免密 sudo。</div>
       </el-form>
       <el-divider />
       <el-form label-width="130px" @submit.prevent="applyTerminalShortcuts(terminalShortcuts)">

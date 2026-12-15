@@ -264,7 +264,7 @@ fn rollback_backup_dir(live_dir: &str, suffix: &str) -> String {
 async fn run_os_script(conn: &SshConnection, script: &str, logger: &TaskLogger) -> Result<()> {
     let command = match conn.server.os {
         OsType::Windows => ssh::powershell_command(script),
-        OsType::Linux => ssh::shell_command(script),
+        OsType::Linux => conn.linux_command(script),
     };
     let mut line_callback = |line: &str| {
         if !line.trim().is_empty() {

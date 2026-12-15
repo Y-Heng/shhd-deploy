@@ -830,7 +830,7 @@ async fn upload_file_once(
 async fn run_remote_script(conn: &SshConnection, script: &str, logger: &TaskLogger) -> Result<String> {
     let command = match conn.server.os {
         OsType::Windows => ssh::powershell_command(script),
-        OsType::Linux => ssh::shell_command(script),
+        OsType::Linux => conn.linux_command(script),
     };
     let mut line_callback = |line: &str| {
         if line.trim().is_empty() || ssh::is_clixml_noise(line) { return; }
@@ -863,7 +863,7 @@ async fn health_check(
             "try {{ Invoke-WebRequest -Uri '{}' -UseBasicParsing -TimeoutSec 10 | Out-Null; exit 0 }} catch {{ $statusCode = 0; try {{ $statusCode = [int]$_.Exception.Response.StatusCode }} catch {{}}; if ($statusCode -gt 0 -and $statusCode -lt 500) {{ exit 0 }} else {{ exit 1 }} }}",
             ps_single_quote(url)
         )),
-        OsType::Linux => ssh::shell_command(&format!(
+        OsType::Linux => conn.linux_command(&format!(
             r#"status=$(curl --globoff --silent --show-error --output /dev/null --write-out '%{{http_code}}' --max-time 10 --url {}) || exit 1
 [ "$status" -ge 100 ] && [ "$status" -lt 500 ]"#,
             ssh::sh_single_quote(url)

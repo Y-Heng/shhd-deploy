@@ -1,6 +1,7 @@
 //! KurumiDeploy 后端入口：注册 Tauri 命令，编排配置、隧道、终端、部署任务与 MCP。
 
 mod config;
+mod crypto;
 mod deploy_backend;
 mod deploy_frontend;
 mod docker;
@@ -108,22 +109,35 @@ async fn set_ssh_idle_timeout(
     Ok(())
 }
 
-/// 导出配置到指定路径
+/// 切换「命令使用 sudo」开关；保存失败时回滚内存中的值
+#[tauri::command]
+async fn set_ssh_sudo(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let mut config = state.config.write().await;
+    let previous = config.ssh_sudo_enabled;
+    config.ssh_sudo_enabled = enabled;
+    if let Err(error) = config::save(&config) {
+        config.ssh_sudo_enabled = previous;
+        return Err(format!("{error:#}"));
+    }
+    Ok(())
+}
+
+/// 导出配置到指定路径（密码字段同样加密，不含明文）
 #[tauri::command]
 async fn export_config(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let config = state.config.read().await.clone();
-    let content = serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?;
+    let content = config::to_disk_json(&config).map_err(|error| error.to_string())?;
     std::fs::write(&path, content).map_err(|error| format!("写入 {} 失败: {}", path, error))?;
     Ok(())
 }
 
-/// 从指定路径导入配置（校验格式后覆盖当前配置）
+/// 从指定路径导入配置（校验格式后覆盖当前配置，密码字段自动解密）
 #[tauri::command]
 async fn import_config(state: State<'_, AppState>, path: String) -> Result<AppConfig, String> {
     let content =
         std::fs::read_to_string(&path).map_err(|error| format!("读取 {} 失败: {}", path, error))?;
-    let imported: AppConfig =
-        serde_json::from_str(&content).map_err(|error| format!("配置格式错误: {}", error))?;
+    let (imported, _) =
+        config::from_disk_json(&content).map_err(|error| format!("配置格式错误: {}", error))?;
     let mut current = state.config.write().await;
     config::save(&imported).map_err(|error| error.to_string())?;
     logger::set_enabled(imported.logging.enabled);
@@ -959,7 +973,9 @@ async fn open_rdp(
 /// 启动桌面应用：加载配置、注册命令、自启隧道与 MCP
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app_config = config::load_or_init().unwrap_or_default();
+    let loaded = config::load_or_init();
+    let app_config = loaded.config;
+    let startup_warning = loaded.startup_warning;
     logger::init(app_config.logging.enabled);
     if app_config.logging.enabled {
         logger::append_log(&format!(
@@ -989,6 +1005,16 @@ pub fn run() {
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
             }
             let app_handle = app.handle().clone();
+            // 配置加载异常时（如解密失败已备份）弹窗提示，避免用户不知情
+            if let Some(warning) = startup_warning {
+                use tauri_plugin_dialog::DialogExt;
+                app_handle
+                    .dialog()
+                    .message(warning)
+                    .kind(tauri_plugin_dialog::MessageDialogKind::Error)
+                    .title("配置加载异常")
+                    .show(|_| {});
+            }
             let state: State<AppState> = app.state();
             let config_arc = state.config.clone();
             let tunnels = state.tunnels.clone();
@@ -1032,6 +1058,7 @@ pub fn run() {
             get_config,
             save_config,
             set_ssh_idle_timeout,
+            set_ssh_sudo,
             shortcut_icon::set_desktop_icon,
             shortcut_icon::has_custom_desktop_icon,
             get_config_path,

@@ -365,6 +365,9 @@ pub struct AppConfig {
     /// 空闲自动断开为 0 时，是否启用 SSH 协议心跳（默认关闭）
     #[serde(default)]
     pub ssh_keepalive_when_idle: bool,
+    /// 是否让所有远端命令统一用 sudo 提权执行（仅 Linux 生效，用登录密码自动提权）
+    #[serde(default)]
+    pub ssh_sudo_enabled: bool,
     /// SFTP 公共远端快捷目录（所有服务器共用）
     #[serde(default = "default_sftp_shortcuts")]
     pub sftp_shortcuts: Vec<String>,
@@ -463,28 +466,148 @@ pub fn known_hosts_file_path() -> PathBuf {
     config_dir().join("known_hosts.json")
 }
 
-/// 加载配置；文件不存在时生成默认模板并保存
-pub fn load_or_init() -> Result<AppConfig> {
-    let path = config_file_path();
-    if path.exists() {
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("读取配置文件失败: {}", path.display()))?;
-        // 兼容带 UTF-8 BOM 的文件（部分编辑器保存时会加上）
-        let content = content.trim_start_matches('\u{feff}');
-        let config: AppConfig =
-            serde_json::from_str(content).with_context(|| "配置文件格式错误")?;
-        return Ok(config);
+/// 敏感字段（密码 / 私钥口令）在磁盘上加密，内存中保持明文。
+/// 仅 `servers[].auth` 里两个字段需要处理，其余字段原样保留。
+fn secret_field_name(auth: &serde_json::Value) -> Option<&'static str> {
+    match auth.get("method").and_then(serde_json::Value::as_str) {
+        Some("password") => Some("password"),
+        Some("key") => Some("passphrase"),
+        _ => None,
     }
-    let default_config = default_template();
-    save(&default_config)?;
-    Ok(default_config)
+}
+
+/// 遍历 `servers[].auth`，对敏感字段调用 `transform`
+fn transform_secrets(
+    value: &mut serde_json::Value,
+    transform: &dyn Fn(&str) -> Result<String>,
+) -> Result<()> {
+    let Some(servers) = value.get_mut("servers").and_then(serde_json::Value::as_array_mut) else {
+        return Ok(());
+    };
+    for server in servers {
+        let Some(auth) = server.get_mut("auth") else {
+            continue;
+        };
+        let Some(field) = secret_field_name(auth) else {
+            continue;
+        };
+        if let Some(serde_json::Value::String(secret)) = auth.get_mut(field) {
+            *secret = transform(secret)?;
+        }
+    }
+    Ok(())
+}
+
+/// 序列化为落盘 / 导出用的 JSON：密码字段加密为密文
+pub fn to_disk_json(config: &AppConfig) -> Result<String> {
+    let mut value = serde_json::to_value(config)?;
+    transform_secrets(&mut value, &|secret| {
+        if secret.is_empty() || crate::crypto::is_encrypted(secret) {
+            Ok(secret.to_string())
+        } else {
+            crate::crypto::encrypt(secret)
+        }
+    })?;
+    Ok(serde_json::to_string_pretty(&value)?)
+}
+
+/// 从磁盘 / 导入的 JSON 反序列化：密码字段解密，兼容历史明文。
+/// 返回 `(配置, 是否需要回写)`；磁盘上仍存在明文密码时后者为 true，用于一次性迁移。
+pub fn from_disk_json(content: &str) -> Result<(AppConfig, bool)> {
+    // 兼容带 UTF-8 BOM 的文件（部分编辑器保存时会加上）
+    let content = content.trim_start_matches('\u{feff}');
+    let mut value: serde_json::Value =
+        serde_json::from_str(content).with_context(|| "配置文件格式错误")?;
+    let plaintext_found = std::cell::Cell::new(false);
+    transform_secrets(&mut value, &|secret| {
+        if crate::crypto::is_encrypted(secret) {
+            crate::crypto::decrypt(secret)
+        } else {
+            if !secret.is_empty() {
+                plaintext_found.set(true);
+            }
+            Ok(secret.to_string())
+        }
+    })?;
+    let config = serde_json::from_value(value).with_context(|| "配置文件格式错误")?;
+    Ok((config, plaintext_found.get()))
+}
+
+/// 配置加载结果：配置内容 + 启动时需要向用户提示的警告
+pub struct LoadResult {
+    pub config: AppConfig,
+    /// 非空表示加载出现问题（如配置文件解密失败已备份），需要在界面上提示用户
+    pub startup_warning: Option<String>,
+}
+
+/// 加载配置；文件不存在时生成默认模板并保存。
+/// 配置文件损坏或解密失败（密钥丢失/来自其它机器）时，先备份原文件再回退到默认配置，
+/// 避免静默清空、也避免用户后续保存把原配置彻底覆盖丢失。
+pub fn load_or_init() -> LoadResult {
+    let path = config_file_path();
+    if !path.exists() {
+        let config = default_template();
+        let startup_warning = save(&config)
+            .err()
+            .map(|error| format!("初始化配置文件失败：{:#}", error));
+        return LoadResult {
+            config,
+            startup_warning,
+        };
+    }
+
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) => {
+            return LoadResult {
+                config: AppConfig::default(),
+                startup_warning: Some(format!(
+                    "读取配置文件失败：{}（{}）",
+                    path.display(),
+                    error
+                )),
+            };
+        }
+    };
+
+    match from_disk_json(&content) {
+        Ok((config, needs_rewrite)) => {
+            if needs_rewrite {
+                // 历史明文密码一次性迁移为密文；写失败不阻塞启动
+                let _ = save(&config);
+            }
+            LoadResult {
+                config,
+                startup_warning: None,
+            }
+        }
+        Err(error) => {
+            let backup_path = path.with_extension("json.bak");
+            let backup_note = match std::fs::copy(&path, &backup_path) {
+                Ok(_) => format!("原文件已备份到 {}", backup_path.display()),
+                Err(copy_error) => format!("原文件备份失败（{}）", copy_error),
+            };
+            let config = default_template();
+            let _ = save(&config);
+            LoadResult {
+                config,
+                startup_warning: Some(format!(
+                    "配置文件无法读取（{:#}），{}，已重新生成默认配置。",
+                    error, backup_note
+                )),
+            }
+        }
+    }
 }
 
 pub fn save(config: &AppConfig) -> Result<()> {
     let dir = config_dir();
-    std::fs::create_dir_all(&dir)?;
-    let content = serde_json::to_string_pretty(config)?;
-    std::fs::write(config_file_path(), content)?;
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("创建配置目录失败: {}", dir.display()))?;
+    let content = to_disk_json(config)?;
+    let path = config_file_path();
+    std::fs::write(&path, content)
+        .with_context(|| format!("写入配置文件失败: {}", path.display()))?;
     Ok(())
 }
 
@@ -701,6 +824,7 @@ fn default_template() -> AppConfig {
         logging: LoggingConfig::default(),
         ssh_idle_timeout_minutes: 0,
         ssh_keepalive_when_idle: false,
+        ssh_sudo_enabled: false,
         quick_commands: vec![
             QuickCommand {
                 id: "qc-ll".into(),
