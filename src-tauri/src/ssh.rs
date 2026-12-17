@@ -82,6 +82,8 @@ pub struct SshConnection {
     _parents: Vec<Handle<SshHandler>>,
     /// 直连上一跳跳板机配置（用于先把文件传到跳板再内网拷贝）
     pub jump_server: Option<ServerConfig>,
+    /// 是否让远端命令统一用 sudo 提权（来自全局配置，仅 Linux 生效）
+    pub sudo_enabled: bool,
 }
 
 impl SshConnection {
@@ -91,6 +93,31 @@ impl SshConnection {
 
     pub fn nearest_jump_handle(&self) -> Option<&Handle<SshHandler>> {
         self._parents.last()
+    }
+
+    /// 构造非交互 Linux 命令：开启 sudo 时用 `sudo -S` 提权，否则用普通登录 shell
+    pub fn linux_command(&self, script: &str) -> String {
+        if self.sudo_enabled && self.server.os == OsType::Linux {
+            sudo_shell_command(script)
+        } else {
+            shell_command(script)
+        }
+    }
+
+    /// 开启 sudo 时，需要经 stdin 把登录密码喂给 `sudo -S`
+    fn sudo_stdin(&self) -> Option<Vec<u8>> {
+        if !self.sudo_enabled || self.server.os != OsType::Linux {
+            return None;
+        }
+        match &self.server.auth {
+            AuthConfig::Password { password } => {
+                let mut bytes = password.as_bytes().to_vec();
+                bytes.push(b'\n');
+                Some(bytes)
+            }
+            // 私钥登录无法提供 sudo 密码，依赖目标机配置的免密 sudo
+            AuthConfig::Key { .. } => None,
+        }
     }
 }
 
@@ -317,6 +344,7 @@ async fn connect_inner(
         server,
         _parents: parents,
         jump_server,
+        sudo_enabled: config.ssh_sudo_enabled,
     })
 }
 
@@ -378,17 +406,34 @@ pub async fn exec(
     command: &str,
     on_line: Option<&mut (dyn FnMut(&str) + Send)>,
 ) -> Result<ExecOutput> {
-    exec_on(&conn.handle, command, on_line).await
+    // 开启 sudo 时把登录密码经 stdin 喂给 `sudo -S`
+    let stdin = conn.sudo_stdin();
+    exec_inner(&conn.handle, command, stdin.as_deref(), on_line).await
 }
 
 /// 在指定 SSH 句柄上执行命令（可用于跳板机本身）
 pub async fn exec_on(
     handle: &Handle<SshHandler>,
     command: &str,
+    on_line: Option<&mut (dyn FnMut(&str) + Send)>,
+) -> Result<ExecOutput> {
+    exec_inner(handle, command, None, on_line).await
+}
+
+/// 在指定 SSH 句柄上执行命令；stdin 非空时会写入并关闭输入（供 sudo -S 读密码）
+async fn exec_inner(
+    handle: &Handle<SshHandler>,
+    command: &str,
+    stdin: Option<&[u8]>,
     mut on_line: Option<&mut (dyn FnMut(&str) + Send)>,
 ) -> Result<ExecOutput> {
     let mut channel = handle.channel_open_session().await?;
     channel.exec(true, command).await?;
+    if let Some(bytes) = stdin {
+        channel.data(bytes).await?;
+        // 关闭 stdin，避免 sudo 等待更多输入
+        channel.eof().await?;
+    }
 
     let mut stdout: Vec<u8> = Vec::new();
     let mut stderr: Vec<u8> = Vec::new();
@@ -455,6 +500,12 @@ pub fn shell_command(script: &str) -> String {
     format!("sh -lc '{}'", escaped)
 }
 
+/// 用 sudo 提权执行：`-S` 从 stdin 读密码，`-p ''` 关闭提示符，`sh -lc` 保留登录环境
+pub fn sudo_shell_command(script: &str) -> String {
+    let escaped = script.replace('\'', "'\\''");
+    format!("sudo -S -p '' sh -lc '{}'", escaped)
+}
+
 /// 从探测命令输出解析系统类型
 pub fn parse_detected_os(output: &str) -> Option<String> {
     let lower = output.to_lowercase();
@@ -475,7 +526,7 @@ pub fn parse_detected_os(output: &str) -> Option<String> {
 pub async fn probe_os(conn: &SshConnection) -> Result<(Option<String>, String)> {
     // Windows 不用 PowerShell/WMI：Get-CimInstance 首次加载模块经常要数秒
     let probe_command = match conn.server.os {
-        OsType::Linux => shell_command(
+        OsType::Linux => conn.linux_command(
             "uname -srm; [ -f /etc/os-release ] && grep -iE '^(ID|ID_LIKE|NAME)=' /etc/os-release",
         ),
         OsType::Windows => "cmd /c ver".to_string(),

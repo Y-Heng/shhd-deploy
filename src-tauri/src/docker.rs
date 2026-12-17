@@ -38,7 +38,7 @@ pub async fn run_docker_deploy(
 
         let escaped_dir = target.work_dir.replace('\'', "'\\''");
         let full_command =
-            ssh::shell_command(&format!("cd '{}' && {}", escaped_dir, command));
+            conn.linux_command(&format!("cd '{}' && {}", escaped_dir, command));
         let mut line_callback = |line: &str| {
             if !line.trim().is_empty() {
                 logger.info(format!("  {}", line));

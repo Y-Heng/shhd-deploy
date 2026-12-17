@@ -272,7 +272,15 @@ impl TerminalManager {
             )
             .await
             .context("申请 PTY 失败")?;
-        channel.request_shell(true).await.context("启动 shell 失败")?;
+        if conn.sudo_enabled && conn.server.os == OsType::Linux {
+            // 开启 sudo 提权：Linux 直接进 root 登录 shell
+            channel
+                .exec(true, "sudo -i")
+                .await
+                .context("启动 sudo shell 失败")?;
+        } else {
+            channel.request_shell(true).await.context("启动 shell 失败")?;
+        }
         crate::logger::append_log(&format!(
             "terminal 会话就绪 [{}] {} ms",
             server_id,

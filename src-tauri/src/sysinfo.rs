@@ -331,7 +331,7 @@ ps -eo pid,%cpu,rss,comm --sort=-%cpu 2>/dev/null | head -n 26 | tail -n +2
 echo "===END==="
 "#;
 
-    let command = ssh::shell_command(script.trim());
+    let command = conn.linux_command(script.trim());
     let output = ssh::exec(conn, &command, None).await?;
     let raw = output.stdout;
 
