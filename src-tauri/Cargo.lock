@@ -4525,7 +4525,7 @@ dependencies = [
 
 [[package]]
 name = "shhd-deploy"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "aes-gcm",
  "anyhow",

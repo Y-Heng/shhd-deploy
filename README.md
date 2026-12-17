@@ -95,6 +95,16 @@ npm run tauri build  # 打包生成安装程序
 - Windows 产物：`src-tauri\target\release\bundle\nsis\*.exe`
 - macOS 产物：`src-tauri/target/release/bundle/dmg/*.dmg`（Apple 限制，macOS 包只能在 Mac 上构建）
 
+### 交给同事打包
+
+同事拿到完整源码后，装好上面的工具链，在 Windows x64 的 **Git Bash（不是 WSL）** 或 macOS 终端运行：
+
+```bash
+bash scripts/package.sh
+```
+
+脚本按锁文件安装依赖并打包，只生成本地安装包，不上传 GitHub，也不需要更新签名私钥。终端会显示安装包路径；默认在 `src-tauri/target/<Rust 目标>/release/bundle/` 下，Windows 取 `nsis/` 里的 `.exe`，macOS 取 `dmg/` 里的 `.dmg`（默认按当前 Node.js 架构构建）。要发布应用内更新，仍须使用下面的签名发布流程。
+
 ### GitHub Releases 与应用内更新
 
 在「设置」中可手动检查更新。「自动下载更新」默认开启，应用启动时会检查并下载，退出应用安装前仍需确认。已手动关闭的设置会保留。`v0.1.1` 及更早版本需先手动安装新版。未提供当前平台安装包时，请到发布页查看可用下载。
