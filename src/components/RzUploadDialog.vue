@@ -7,7 +7,7 @@ import type { UploadRequest } from '../rzUploadPicker'
 import type { LocalDirEntry } from '../types'
 
 const { request } = defineProps<{ request: UploadRequest }>()
-const recentKey = 'shhd-deploy.rz-upload-folders'
+const recentKey = 'shhd-deploy.rz-upload-confirmed-folders'
 const recent = ref<string[]>([])
 const home = ref('')
 const directory = ref('')
@@ -49,7 +49,7 @@ function list(path: string) {
   return result
 }
 
-async function browse(path: string, record = true) {
+async function browse(path: string) {
   if (path === directory.value && !loading.value && !error.value) return true
   const id = ++navigation
   loading.value = true
@@ -61,7 +61,6 @@ async function browse(path: string, record = true) {
     directory.value = path
     selected.value = new Set()
     anchor = ''
-    if (record) remember(path)
     return true
   } catch (cause) {
     if (id === navigation) error.value = String(cause)
@@ -105,7 +104,7 @@ function select(row: LocalDirEntry, event: MouseEvent | KeyboardEvent) {
 }
 
 function confirm(paths = [...selected.value]) {
-  if (loading.value || !paths.length) return
+  if (loading.value || request.signal.aborted || !paths.length) return
   remember(directory.value)
   request.finish(paths)
 }
@@ -140,8 +139,8 @@ onMounted(async () => {
   try {
     home.value = await api.getHomeDir()
     if (navigation || request.signal.aborted) return
-    if (!recent.value[0] || !(await browse(recent.value[0], false))) {
-      if (navigation <= 1 && !request.signal.aborted) await browse(home.value, false)
+    if (!recent.value[0] || !(await browse(recent.value[0]))) {
+      if (navigation <= 1 && !request.signal.aborted) await browse(home.value)
     }
   } catch (cause) {
     if (!navigation) error.value = String(cause)
@@ -156,8 +155,8 @@ onMounted(async () => {
     align-center append-to-body :close-on-click-modal="false" :before-close="() => request.finish([])"
   >
     <div class="rz-picker">
-      <section class="rz-pane rz-recent" aria-label="最近打开文件夹">
-        <header>最近打开文件夹</header>
+      <section class="rz-pane rz-recent" aria-label="最近上传文件夹">
+        <header>最近上传文件夹</header>
         <div class="rz-scroll">
           <button v-for="path in recent" :key="path" type="button" :title="path"
             :class="{ 'is-current': directory === path }" @click="browse(path)">{{ path }}</button>

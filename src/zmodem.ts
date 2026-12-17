@@ -46,6 +46,8 @@ interface Session {
   _parse_and_consume_subpacket: () => unknown;
   _next_subpacket_handler?: Session['_consume_ZDATA_data'];
   _file_offset: number;
+  _consume_first: () => void;
+  _stop_keepalive?: () => void;
   _send_header: (name: string, ...args: unknown[]) => void;
   _send_ZRINIT: () => void;
   _create_header_bytes: (args: unknown[]) => [number[], Header];
@@ -83,6 +85,7 @@ const CANCEL_TRAILERS = [
   [CAN, 0x68, 0xe7, CAN, 0x46, 0x6b, CAN, 0xd1],
 ];
 const CANCEL_TIMEOUT = 10_000;
+const UPLOAD_FINISH_TIMEOUT = 2_000;
 
 interface Download {
   file: Resource;
@@ -132,7 +135,8 @@ function limitReceiveWindow(session: Session) {
   };
 }
 
-function configureUpload(session: Session) {
+function configureUpload(run: Active) {
+  const { session } = run;
   const createHeader = session._create_header_bytes;
   session._create_header_bytes = function (args) {
     const result = createHeader.call(this, args);
@@ -143,8 +147,9 @@ function configureUpload(session: Session) {
   };
   const consumeHeader = session._consume_header;
   session._consume_header = function (header) {
-    // rz can repeat its initial advertisement while the file dialog is open.
-    if (header.NAME !== 'ZRINIT' || this._next_header_handler?.ZRINIT) consumeHeader.call(this, header);
+    // rz can repeat its advertisement or acknowledge a keepalive sent just before ZFIN.
+    const lateReply = header.NAME === 'ZRINIT' || (header.NAME === 'ZACK' && run.cancelTimer !== undefined);
+    if (!lateReply || this._next_header_handler?.[header.NAME]) consumeHeader.call(this, header);
   };
 }
 
@@ -224,7 +229,12 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
     if (abort && !run.session.has_ended()) {
       if (!disposed) {
         // Already-buffered SSH output is still protocol data until the peer sends CAN.
-        draining = { cans: 0, timer: closeOnCancelTimeout() };
+        const timer = run.session.type === 'send' ? window.setTimeout(() => {
+          draining = undefined;
+          terminal.options.disableStdin = false;
+          message('未收到远端取消应答；若仍在等待 rz，按 Ctrl+C 返回终端');
+        }, UPLOAD_FINISH_TIMEOUT) : closeOnCancelTimeout();
+        draining = { cans: 0, timer };
       }
       run.output.length = 0;
       run.session.set_sender(() => {
@@ -253,12 +263,24 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
     });
   }
 
+  function closeUploadPicker(run: Active) {
+    // Nothing has been offered yet: finish with ZFIN/OO instead of requiring a CAN reply.
+    run.session._stop_keepalive?.();
+    run.cancelTimer = window.setTimeout(() => finish(run, '已取消上传', true), UPLOAD_FINISH_TIMEOUT);
+    update(run, { status: '正在取消上传' });
+    try {
+      void run.session.close();
+    } catch {
+      finish(run, '已取消上传', true);
+    }
+  }
+
   async function upload(run: Active) {
     await api.restoreMouseCursor().catch(() => {});
     run.stop.signal.throwIfAborted();
     const paths = await pickRzUploadFiles(run.stop.signal);
     run.stop.signal.throwIfAborted();
-    if (!paths.length) return finish(run, '已取消上传', true);
+    if (!paths.length) return closeUploadPicker(run);
 
     for (const [index, path] of paths.entries()) {
       const name = basename(path) || 'upload.bin';
@@ -372,7 +394,7 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
     });
     const fail = (error: unknown) => finish(run, `传输失败：${String(error)}`, true);
     if (session.type === 'send') {
-      configureUpload(session);
+      configureUpload(run);
       void upload(run).catch(fail);
     } else {
       limitReceiveWindow(session);
@@ -470,7 +492,23 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
           const chunk = bytes.subarray(at, at + CHUNK);
           at += chunk.length;
           run.session.consume(Array.from(chunk));
-          if (run.session._input_buffer.length > RECEIVE_WINDOW * 2) throw new Error('ZMODEM 响应过大');
+          const buffer = run.session._input_buffer;
+          if (buffer.length > RECEIVE_WINDOW * 2) throw new Error('ZMODEM 响应过大');
+          if (run.cancelTimer !== undefined) {
+            // The sender parser consumes one header per call. A repeated ZRINIT can precede ZFIN in the same frame.
+            while (buffer.length && !run.session.has_ended()) {
+              const length = buffer.length;
+              run.session._consume_first();
+              if (buffer.length >= length) break;
+            }
+            if (run.session.has_ended()) {
+              await flush(run); // Complete OO before restoring terminal input.
+              if (active !== run) return;
+              finish(run, '已取消上传');
+              if (buffer.length) terminal.write(Uint8Array.from(buffer));
+              return consume(bytes.subarray(at));
+            }
+          }
         }
       } catch (error) {
         return failInput(run, error, '上传', bytes.subarray(at));
@@ -511,10 +549,9 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
     consume,
     isTransferring: () => !!active || !!draining,
     cancel: () => {
-      if (!active) return;
+      if (!active || active.cancelTimer !== undefined) return;
       const run = active;
       if (run.session.type === 'receive' && !run.session.has_ended()) {
-        if (run.cancelTimer !== undefined) return;
         run.cancelTimer = closeOnCancelTimeout();
         update(run, { status: '正在取消传输' });
         if (run.receive) {
