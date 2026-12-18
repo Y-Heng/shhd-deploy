@@ -92,17 +92,12 @@ fn get_config_path() -> String {
 }
 
 #[tauri::command]
-async fn set_ssh_idle_timeout(
-    state: State<'_, AppState>,
-    minutes: u32,
-    keepalive_when_idle: bool,
-) -> Result<(), String> {
+async fn set_ssh_idle_timeout(state: State<'_, AppState>, minutes: u32) -> Result<(), String> {
     let mut config = state.config.write().await;
-    let previous = (config.ssh_idle_timeout_minutes, config.ssh_keepalive_when_idle);
+    let previous = config.ssh_idle_timeout_minutes;
     config.ssh_idle_timeout_minutes = minutes;
-    config.ssh_keepalive_when_idle = keepalive_when_idle;
     if let Err(error) = config::save(&config) {
-        (config.ssh_idle_timeout_minutes, config.ssh_keepalive_when_idle) = previous;
+        config.ssh_idle_timeout_minutes = previous;
         return Err(error.to_string());
     }
     state.terminals.set_idle_timeout(minutes);

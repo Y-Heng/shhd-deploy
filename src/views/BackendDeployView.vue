@@ -177,6 +177,43 @@ const modeDescriptions: Record<DeployMode, string> = {
   replace: "使用已上传的中转内容：备份 → 滚动替换 → 健康检查",
 };
 
+// 开始部署前校验本地是否真有可打包文件，没有文件不允许开始
+async function ensureDeployableFiles(): Promise<boolean> {
+  // 已通过预览确认过文件，直接按勾选结果判断
+  const confirmedIds = Object.keys(previewPaths.value);
+  if (confirmedIds.length > 0) {
+    const total = selectedProjectIds.value.reduce(
+      (sum, id) => sum + (previewPaths.value[id]?.length ?? 0),
+      0
+    );
+    if (total === 0) {
+      ElMessage.warning("预览中未勾选任何文件，请重新预览并勾选要部署的文件");
+      return false;
+    }
+    return true;
+  }
+  try {
+    const previews = await api.previewBackendPack(
+      selectedGroupId.value,
+      selectedProjectIds.value,
+      deployNewerThan.value || ""
+    );
+    const emptyProjects = previews.filter((item) => item.includedCount === 0).map((item) => item.projectName);
+    if (emptyProjects.length === previews.length) {
+      ElMessage.warning("所选项目没有符合条件的可部署文件，请检查本地产物目录或文件修改时间范围");
+      return false;
+    }
+    if (emptyProjects.length > 0) {
+      ElMessage.warning(`以下项目没有可部署文件，将无法开始部署：${emptyProjects.join("、")}`);
+      return false;
+    }
+    return true;
+  } catch (error) {
+    ElMessage.error(String(error));
+    return false;
+  }
+}
+
 async function startDeploy() {
   if (task.running.value) return;
   if (!selectedGroup.value) return;
@@ -193,6 +230,8 @@ async function startDeploy() {
     ElMessage.warning("请填写本次上线的功能名称");
     return;
   }
+  // 非「从中转替换」需要本地文件，先校验实际有没有文件
+  if (deployMode.value !== "replace" && !(await ensureDeployableFiles())) return;
   const projectNames = selectedGroup.value.projects
     .filter((project) => selectedProjectIds.value.includes(project.id))
     .map((project) => project.name)

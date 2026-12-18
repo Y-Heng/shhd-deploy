@@ -597,6 +597,7 @@ fn zip_project_directory(
     extra_includes: &[String],
     only_paths: Option<&HashSet<String>>,
     newer_than_override: Option<&str>,
+    cancel: &CancellationToken,
 ) -> Result<(u64, u64, u64)> {
     use std::io::{Read, Write};
     use zip::write::SimpleFileOptions;
@@ -616,6 +617,7 @@ fn zip_project_directory(
     let mut read_buffer = vec![0u8; 1024 * 1024];
 
     for file in files {
+        check_cancel(cancel)?;
         let pack = match only_paths {
             Some(paths) => paths.contains(&file.relative),
             None => file.included,
@@ -658,6 +660,7 @@ async fn upload_file(
     progress_base: f64,
     progress_span: f64,
     step_name: &str,
+    cancel: &CancellationToken,
 ) -> Result<()> {
     let remote_sftp_path = ssh::to_sftp_path(remote_path);
     let mut local_file = tokio::fs::File::open(local_path)
@@ -679,6 +682,7 @@ async fn upload_file(
             conn.server.name
         ));
         let mut last_report = Instant::now();
+        check_cancel(cancel)?;
         match ssh::upload_through_jump(conn, local_path, remote_path, |sent, total| {
             if last_report.elapsed().as_millis() > 500 {
                 let fraction = sent as f64 / total.max(1) as f64;
@@ -713,6 +717,7 @@ async fn upload_file(
     }
 
     for attempt in 0..2 {
+        check_cancel(cancel)?;
         if attempt > 0 {
             logger.info(format!(
                 "上传中断，正在重试: {:#}",
@@ -737,6 +742,7 @@ async fn upload_file(
             progress_span,
             step_name,
             ssh::sftp_write_chunk(conn.server.os),
+            cancel,
         )
         .await
         {
@@ -770,6 +776,7 @@ async fn upload_file_once(
     progress_span: f64,
     step_name: &str,
     chunk_size: usize,
+    cancel: &CancellationToken,
 ) -> Result<()> {
     let mut remote_file = sftp
         .create(remote_sftp_path.to_string())
@@ -783,6 +790,7 @@ async fn upload_file_once(
     let progress_total = total_bytes.max(1);
 
     loop {
+        if cancel.is_cancelled() { bail!("任务已被取消"); }
         let read = local_file.read(&mut buffer).await?;
         if read == 0 { break; }
         remote_file
@@ -1159,6 +1167,7 @@ async fn upload_and_expand(
     progress_base: f64,
     progress_span: f64,
     label: &str,
+    cancel: &CancellationToken,
 ) -> Result<()> {
     let remote_zip = remote_upload_zip(conn.server.os, staging_release, project);
     upload_file(
@@ -1169,6 +1178,7 @@ async fn upload_and_expand(
         progress_base,
         progress_span,
         label,
+        cancel,
     )
     .await?;
     expand_uploaded_zip(conn, project, staging_release, logger).await?;
@@ -1263,6 +1273,7 @@ pub async fn run_backend_deploy(
     // 第 1 步：本地产物校验
     logger.progress(2.0, "校验本地产物");
     for project in &projects {
+        check_cancel(&cancel)?;
         let bin_path = Path::new(&project.local_bin_dir);
         if !bin_path.is_dir() {
             bail!("本地产物目录不存在: {}", project.local_bin_dir);
@@ -1360,6 +1371,7 @@ pub async fn run_backend_deploy(
     std::fs::create_dir_all(&temp_dir)?;
     let mut zip_paths: Vec<(BackendProject, PathBuf)> = Vec::new();
     for project in &projects {
+        check_cancel(&cancel)?;
         let zip_path = temp_dir.join(format!("{}.zip", uuid::Uuid::new_v4()));
         let zip_path_clone = zip_path.clone();
         let project_for_zip = project.clone();
@@ -1373,6 +1385,7 @@ pub async fn run_backend_deploy(
             .get(&project.id)
             .map(|paths| paths.iter().cloned().collect());
         let newer_than = request.newer_than.clone();
+        let cancel_for_zip = cancel.clone();
         let (file_count, skipped_count, total_bytes) = tokio::task::spawn_blocking(move || {
             zip_project_directory(
                 &project_for_zip,
@@ -1380,6 +1393,7 @@ pub async fn run_backend_deploy(
                 &extra,
                 only_paths.as_ref(),
                 newer_than.as_deref(),
+                &cancel_for_zip,
             )
         })
         .await??;
@@ -1445,6 +1459,7 @@ if (Test-Path $uploadDir) {{ Remove-Item -LiteralPath $uploadDir -Recurse -Force
                         progress_base,
                         progress_span,
                         &format!("上传 {}", project.name),
+                        &cancel,
                     )
                     .await?;
                     for target in other_servers {
@@ -1459,6 +1474,7 @@ if (Test-Path $uploadDir) {{ Remove-Item -LiteralPath $uploadDir -Recurse -Force
                             progress_base + progress_span,
                             0.0,
                             &format!("上传 {} → {}", project.name, target.name),
+                            &cancel,
                         )
                         .await?;
                         let _ = run_remote_script(&conn, &cleanup_script, &logger).await;
@@ -1508,6 +1524,7 @@ if (Test-Path $uploadDir) {{ Remove-Item -LiteralPath $uploadDir -Recurse -Force
                 progress_base,
                 progress_span,
                 &format!("上传 {}", project.name),
+                &cancel,
             )
             .await?;
         }
@@ -1538,6 +1555,7 @@ if (Test-Path $uploadDir) {{ Remove-Item -LiteralPath $uploadDir -Recurse -Force
                             progress,
                             0.0,
                             &format!("上传 {} → {}", project.name, target.name),
+                            &cancel,
                         )
                         .await?;
                     }
@@ -1741,6 +1759,7 @@ else {{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn linux_deploy_rejects_overlapping_or_invalid_paths() {
@@ -1760,5 +1779,57 @@ mod tests {
         assert!(validate_linux_paths(&group, projects, "20261211-发布").is_err());
         group.backup_dir = "/srv/app".into();
         assert!(validate_linux_paths(&group, projects, "20261211-发布").is_err());
+    }
+
+    #[test]
+    fn check_cancel_detects_cancellation() {
+        let token = CancellationToken::new();
+        assert!(check_cancel(&token).is_ok());
+        token.cancel();
+        assert!(check_cancel(&token).is_err());
+    }
+
+    /// 构造一个只含单个项目的配置，指向给定本地产物目录
+    fn config_for_local_dir(local_dir: &Path) -> AppConfig {
+        let group: BackendGroup = serde_json::from_value(serde_json::json!({
+            "id": "g", "name": "G",
+            "stagingDir": "/srv/stage", "backupDir": "/srv/backup",
+            "projects": [{
+                "id": "web", "name": "Web",
+                "localBinDir": local_dir.to_string_lossy(),
+                "remoteAppDir": "/srv/app"
+            }]
+        }))
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.backend_groups = vec![group];
+        config
+    }
+
+    fn preview_included_count(config: &AppConfig) -> u64 {
+        let previews = preview_backend_pack(config, "g", &["web".to_string()], None).unwrap();
+        previews[0].included_count
+    }
+
+    /// 问题2：产物目录为空时，预览必须报告 0 个可部署文件（前端据此拦截部署）
+    #[test]
+    fn preview_reports_zero_for_empty_dir() {
+        let dir = std::env::temp_dir().join(format!("shhd_pack_empty_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = config_for_local_dir(&dir);
+        assert_eq!(preview_included_count(&config), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 产物目录里有文件时，预览应报告大于 0 的可部署文件
+    #[test]
+    fn preview_reports_files_when_present() {
+        let dir = std::env::temp_dir().join(format!("shhd_pack_files_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("app.jar"), b"jar").unwrap();
+        std::fs::write(dir.join("nested").join("lib.so"), b"so").unwrap();
+        let config = config_for_local_dir(&dir);
+        assert_eq!(preview_included_count(&config), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

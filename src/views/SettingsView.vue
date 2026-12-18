@@ -20,7 +20,6 @@ const targetScope = ref<'all' | 'custom'>('all')
 const logDirPath = ref('')
 const helpDialogVisible = ref(false)
 const sshIdleMinutes = ref<number | undefined>(0)
-const sshKeepaliveWhenIdle = ref(false)
 const sshSudoEnabled = ref(false)
 const isWindows = navigator.userAgent.includes('Windows')
 const customDesktopIcon = ref(false)
@@ -77,7 +76,6 @@ function ensureLoggingConfig() {
 async function reloadConfig() {
   config.value = await api.getConfig()
   sshIdleMinutes.value = config.value.sshIdleTimeoutMinutes ?? 0
-  sshKeepaliveWhenIdle.value = config.value.sshKeepaliveWhenIdle ?? false
   sshSudoEnabled.value = config.value.sshSudoEnabled ?? false
   ensureLoggingConfig()
   configText.value = JSON.stringify(config.value, null, 2)
@@ -94,10 +92,9 @@ async function saveSshIdle() {
   }
   savingSshIdle.value = true
   try {
-    await api.setSshIdleTimeout(minutes, sshKeepaliveWhenIdle.value)
+    await api.setSshIdleTimeout(minutes)
     if (config.value) {
       config.value.sshIdleTimeoutMinutes = minutes
-      config.value.sshKeepaliveWhenIdle = sshKeepaliveWhenIdle.value
       configText.value = JSON.stringify(config.value, null, 2)
     }
     ElMessage.success('SSH 空闲设置已保存')
@@ -321,13 +318,13 @@ async function copyRecentLogs() {
           <span class="form-hint">分钟（0 表示不自动断开）</span>
         </el-form-item>
         <el-form-item v-if="sshIdleMinutes === 0" label="SSH 心跳">
-          <el-switch v-model="sshKeepaliveWhenIdle" :disabled="savingSshIdle" />
-          <span class="form-hint">开启时每 30 秒发送协议心跳</span>
+          <el-tag type="success" effect="plain">自动开启</el-tag>
+          <span class="form-hint">每 30 秒发送协议心跳保活，长时间无输入也不会被断开</span>
         </el-form-item>
         <el-form-item>
           <el-button class="ssh-save-button" type="primary" native-type="submit" :loading="savingSshIdle">保存 SSH 设置</el-button>
         </el-form-item>
-        <div class="permission-description">空闲时限保存后立即生效，心跳设置在重新连接后生效。协议心跳只保活连接，不会阻止远端 Shell 空闲登出。</div>
+        <div class="permission-description">空闲时限保存后立即生效，心跳设置在重新连接后生效。协议心跳保活连接，降低长时间空闲掉线的概率。</div>
       </el-form>
       <el-divider />
       <el-form label-width="130px">

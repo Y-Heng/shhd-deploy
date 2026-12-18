@@ -30,6 +30,8 @@ interface TermSession {
   zmodem?: ZmodemSessionController
   zmodemProgress?: ZmodemProgress | null
   closed: boolean
+  /** 断开原因，用于窗口内的重新连接提示 */
+  closedReason: string
   connecting: boolean
   popoutLabel: string
   panelMode: MainPanelMode
@@ -242,7 +244,13 @@ async function openSessionForServer(serverId: string) {
   const { terminal, fitAddon } = createSshTerminal()
   terminal.onData(data => {
     const current = sessions.value.find(item => item.uiId === uiId)
-    if (!current || current.closed || current.connecting || !current.sessionId) return
+    if (!current) return
+    // 会话已断开：回车键直接触发重新连接，其它按键忽略
+    if (current.closed) {
+      if (data.includes('\r') || data.includes('\n')) void reconnectSession(uiId)
+      return
+    }
+    if (current.connecting || !current.sessionId) return
     api.terminalWrite(current.sessionId, data)
   })
   let lastSentCols = 0
@@ -275,6 +283,7 @@ async function openSessionForServer(serverId: string) {
     terminal,
     fitAddon,
     closed: false,
+    closedReason: '',
     connecting: true,
     popoutLabel: '',
     panelMode: 'terminal'
@@ -329,6 +338,56 @@ function onOpenSshRequest(payload: unknown) {
   const serverId = String(payload ?? '')
   if (!serverId) return
   openSessionForServer(serverId)
+}
+
+/** 断线后复用原 Terminal 重新建立 SSH 会话（回车或点击按钮触发） */
+async function reconnectSession(uiId: string) {
+  const session = sessions.value.find(item => item.uiId === uiId)
+  if (!session || session.connecting) return
+  if (!config.value) await reloadConfig()
+  const server = config.value?.servers.find(item => item.id === session.serverId)
+  if (!server) {
+    ElMessage.error('找不到服务器配置')
+    return
+  }
+  const pendingResizeTimer = terminalResizeTimers.get(uiId)
+  if (pendingResizeTimer) {
+    clearTimeout(pendingResizeTimer)
+    terminalResizeTimers.delete(uiId)
+  }
+  session.zmodem?.dispose()
+  session.zmodem = undefined
+  session.zmodemProgress = null
+  session.closed = false
+  session.closedReason = ''
+  session.connecting = true
+  syncSessionFlags()
+  session.terminal.write(`\r\n\x1b[32m正在重新连接 ${server.name}（${server.host}:${server.port}）…\x1b[0m\r\n`)
+  try {
+    const { terminal, fitAddon } = session
+    fitAddon.fit()
+    const cols = Math.max(terminal.cols, 20)
+    const rows = Math.max(terminal.rows, 5)
+    const sessionId = await api.terminalOpen(server.id, cols, rows)
+    session.sessionId = sessionId
+    session.zmodem = createZmodemSession({
+      sessionId,
+      terminal,
+      onProgress: progress => { session.zmodemProgress = progress },
+    })
+    session.connecting = false
+    syncSessionFlags()
+    await nextTick()
+    fitAddon.fit()
+    await api.terminalResize(sessionId, terminal.cols, terminal.rows)
+    terminal.focus()
+  } catch (error) {
+    session.connecting = false
+    session.closed = true
+    session.closedReason = '重新连接失败'
+    session.terminal.write(`\r\n\x1b[31m[重新连接失败] ${String(error)}\x1b[0m\r\n`)
+    syncSessionFlags()
+  }
 }
 
 async function closeSession(uiId: string) {
@@ -804,9 +863,14 @@ onMounted(async () => {
       if (!session || session.closed) return
       session.closed = true
       session.zmodem?.dispose()
+      session.zmodem = undefined
+      session.zmodemProgress = null
       session.connecting = false
       const reason = event.payload.idleTimeout ? '空闲超时，SSH 已自动断开' : '会话已断开'
-      session.terminal.write(`\r\n\x1b[31m[${reason}]\x1b[0m\r\n`)
+      session.closedReason = reason
+      session.terminal.write(
+        `\r\n\x1b[31m[${reason}]\x1b[0m\r\n\x1b[33m按回车键或点击「重新连接」可恢复会话\x1b[0m\r\n`
+      )
       syncSessionFlags()
     })
   )
@@ -933,6 +997,11 @@ onUnmounted(() => {
               <div v-if="session.connecting" class="term-connecting">
                 <el-icon class="is-loading" :size="22"><Loading /></el-icon>
                 <span>正在连接 {{ session.title }}…</span>
+              </div>
+              <div v-else-if="session.closed" class="term-closed">
+                <div class="term-closed-text">{{ session.closedReason || '会话已断开' }}</div>
+                <el-button type="primary" size="small" @click="reconnectSession(session.uiId)">重新连接</el-button>
+                <div class="term-closed-hint">按回车键也可重新连接</div>
               </div>
               <div :id="`term-${session.uiId}`" class="terminal-container" :class="{ 'is-connecting': session.connecting }" @contextmenu="onTerminalContextMenu" />
             </div>
@@ -1373,6 +1442,35 @@ onUnmounted(() => {
   color: var(--term-accent);
   background: rgba(30, 30, 46, 0.88);
   font-size: 14px;
+}
+
+.term-closed {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--term-text);
+  background: rgba(30, 30, 46, 0.88);
+  font-size: 14px;
+  /* 不拦截鼠标事件，点击终端区域仍能聚焦 xterm，回车即可重连 */
+  pointer-events: none;
+}
+
+.term-closed .el-button {
+  pointer-events: auto;
+}
+
+.term-closed-text {
+  color: #f56c6c;
+}
+
+.term-closed-hint {
+  color: var(--term-muted);
+  font-size: 12px;
 }
 
 .terminal-container.is-connecting {

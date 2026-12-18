@@ -4,3 +4,7 @@ src-tauri/target/
 src-tauri/gen/schemas/
 app-icon.png
 *.local
+
+
+.trae/
+.trae-html-share-packages

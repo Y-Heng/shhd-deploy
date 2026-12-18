@@ -15,6 +15,14 @@ import { rzUploadRequest } from "./rzUploadPicker";
 
 initAppearance();
 
+// 屏蔽 WebView 原生右键菜单：其中「刷新」会重载整个应用导致会话/页面状态全部丢失。
+// 输入框保留原生菜单（复制/粘贴），终端与 SFTP 使用各自的自定义右键菜单。
+window.addEventListener("contextmenu", (event) => {
+  const target = event.target as HTMLElement | null;
+  if (target?.closest("input, textarea, [contenteditable='true']")) return;
+  event.preventDefault();
+});
+
 const popout = parsePopoutHash();
 const app = createApp({
   setup: () => () => {

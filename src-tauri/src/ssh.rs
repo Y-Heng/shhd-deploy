@@ -259,8 +259,10 @@ pub async fn connect(config: &AppConfig, server_id: &str) -> Result<SshConnectio
     connect_inner(config, server_id, 0, None, Some(Duration::from_secs(15))).await
 }
 
-fn terminal_keepalive(minutes: u32, enabled_when_no_timeout: bool) -> Option<Duration> {
-    (minutes == 0 && enabled_when_no_timeout).then_some(Duration::from_secs(30))
+fn terminal_keepalive(minutes: u32) -> Option<Duration> {
+    // 只要没开启「空闲自动断开」，就持续发送 SSH 协议心跳，
+    // 避免终端长时间无输入时被网络设备 / 远端 sshd 判定空闲而断开。
+    (minutes == 0).then_some(Duration::from_secs(30))
 }
 
 pub async fn connect_terminal(
@@ -268,7 +270,7 @@ pub async fn connect_terminal(
     server_id: &str,
     slots: Arc<tokio::sync::Semaphore>,
 ) -> Result<SshConnection> {
-    let interval = terminal_keepalive(config.ssh_idle_timeout_minutes, config.ssh_keepalive_when_idle);
+    let interval = terminal_keepalive(config.ssh_idle_timeout_minutes);
     connect_inner(config, server_id, 0, Some(slots), interval).await
 }
 
@@ -836,16 +838,12 @@ pub async fn upload_through_jump(
 #[cfg(test)]
 mod tests {
     use super::{jump_intranet_copy_script, terminal_keepalive};
-    use crate::config::AppConfig;
     use std::time::Duration;
 
     #[test]
-    fn terminal_keepalive_is_opt_in_and_disabled_with_idle_timeout() {
-        let default: AppConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(terminal_keepalive(default.ssh_idle_timeout_minutes, default.ssh_keepalive_when_idle), None);
-        assert_eq!(terminal_keepalive(0, true), Some(Duration::from_secs(30)));
-        assert_eq!(terminal_keepalive(5, false), None);
-        assert_eq!(terminal_keepalive(5, true), None);
+    fn terminal_keepalive_enabled_when_no_idle_timeout() {
+        assert_eq!(terminal_keepalive(0), Some(Duration::from_secs(30)));
+        assert_eq!(terminal_keepalive(5), None);
     }
 
     fn sample_script() -> String {

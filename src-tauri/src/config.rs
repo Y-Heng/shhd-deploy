@@ -362,9 +362,6 @@ pub struct AppConfig {
     /// SSH 终端空闲断开时间（分钟，0 表示不自动断开）
     #[serde(default)]
     pub ssh_idle_timeout_minutes: u32,
-    /// 空闲自动断开为 0 时，是否启用 SSH 协议心跳（默认关闭）
-    #[serde(default)]
-    pub ssh_keepalive_when_idle: bool,
     /// 是否让所有远端命令统一用 sudo 提权执行（仅 Linux 生效，用登录密码自动提权）
     #[serde(default)]
     pub ssh_sudo_enabled: bool,
@@ -823,7 +820,6 @@ fn default_template() -> AppConfig {
         mcp: McpConfig::default(),
         logging: LoggingConfig::default(),
         ssh_idle_timeout_minutes: 0,
-        ssh_keepalive_when_idle: false,
         ssh_sudo_enabled: false,
         quick_commands: vec![
             QuickCommand {
