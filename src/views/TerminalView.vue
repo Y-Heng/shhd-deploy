@@ -33,6 +33,14 @@ interface TermSession {
   /** 断开原因，用于窗口内的重新连接提示 */
   closedReason: string
   connecting: boolean
+  /** 用户主动关闭，关闭后不再自动重连 */
+  userClosed: boolean
+  /** 是否允许断线后自动重连 */
+  autoReconnect: boolean
+  /** 连续自动重连次数，重连成功后清零 */
+  reconnectAttempt: number
+  /** 待执行的自动重连定时器 */
+  reconnectTimer: ReturnType<typeof setTimeout> | null
   popoutLabel: string
   panelMode: MainPanelMode
 }
@@ -56,6 +64,10 @@ const dropHint = ref<{ sessionId: string; place: 'before' | 'after' } | null>(nu
 let lastPointerX = 0
 let lastPointerY = 0
 let suppressNextTabClick = false
+
+/** 断线自动重连：首次等待时长与退避上限 */
+const AUTO_RECONNECT_BASE_MS = 2000
+const AUTO_RECONNECT_MAX_MS = 30000
 
 const visibleSessions = computed(() => sessions.value.filter(session => !session.popoutLabel))
 
@@ -247,7 +259,7 @@ async function openSessionForServer(serverId: string) {
     if (!current) return
     // 会话已断开：回车键直接触发重新连接，其它按键忽略
     if (current.closed) {
-      if (data.includes('\r') || data.includes('\n')) void reconnectSession(uiId)
+      if (data.includes('\r') || data.includes('\n')) manualReconnect(uiId)
       return
     }
     if (current.connecting || !current.sessionId) return
@@ -285,6 +297,10 @@ async function openSessionForServer(serverId: string) {
     closed: false,
     closedReason: '',
     connecting: true,
+    userClosed: false,
+    autoReconnect: true,
+    reconnectAttempt: 0,
+    reconnectTimer: null,
     popoutLabel: '',
     panelMode: 'terminal'
   })
@@ -340,15 +356,59 @@ function onOpenSshRequest(payload: unknown) {
   openSessionForServer(serverId)
 }
 
-/** 断线后复用原 Terminal 重新建立 SSH 会话（回车或点击按钮触发） */
-async function reconnectSession(uiId: string) {
+/** 取消该会话待执行的自动重连 */
+function cancelAutoReconnect(session: TermSession) {
+  if (session.reconnectTimer) {
+    clearTimeout(session.reconnectTimer)
+    session.reconnectTimer = null
+  }
+}
+
+/** 断线后按指数退避安排一次自动重连（2s、4s、8s… 上限 30s） */
+function scheduleAutoReconnect(uiId: string) {
+  const session = sessions.value.find(item => item.uiId === uiId)
+  if (!session || session.userClosed || !session.autoReconnect) return
+  cancelAutoReconnect(session)
+  const delay = Math.min(AUTO_RECONNECT_BASE_MS * 2 ** session.reconnectAttempt, AUTO_RECONNECT_MAX_MS)
+  session.reconnectTimer = setTimeout(() => {
+    session.reconnectTimer = null
+    void runAutoReconnect(uiId)
+  }, delay)
+}
+
+/** 执行一次重连；失败则继续退避重试，直到成功或用户关闭会话 */
+async function runAutoReconnect(uiId: string) {
+  const session = sessions.value.find(item => item.uiId === uiId)
+  if (!session || session.userClosed || session.connecting) return
+  const ok = await reconnectSession(uiId)
+  const latest = sessions.value.find(item => item.uiId === uiId)
+  if (!latest || latest.userClosed) return
+  if (ok) {
+    latest.reconnectAttempt = 0
+    return
+  }
+  latest.reconnectAttempt += 1
+  scheduleAutoReconnect(uiId)
+}
+
+/** 用户主动立即重连（回车键 / 点击按钮）：重置退避并马上重试 */
+function manualReconnect(uiId: string) {
   const session = sessions.value.find(item => item.uiId === uiId)
   if (!session || session.connecting) return
+  cancelAutoReconnect(session)
+  session.reconnectAttempt = 0
+  void runAutoReconnect(uiId)
+}
+
+/** 断线后复用原 Terminal 重新建立 SSH 会话；成功返回 true */
+async function reconnectSession(uiId: string): Promise<boolean> {
+  const session = sessions.value.find(item => item.uiId === uiId)
+  if (!session || session.connecting) return false
   if (!config.value) await reloadConfig()
   const server = config.value?.servers.find(item => item.id === session.serverId)
   if (!server) {
     ElMessage.error('找不到服务器配置')
-    return
+    return false
   }
   const pendingResizeTimer = terminalResizeTimers.get(uiId)
   if (pendingResizeTimer) {
@@ -381,12 +441,14 @@ async function reconnectSession(uiId: string) {
     fitAddon.fit()
     await api.terminalResize(sessionId, terminal.cols, terminal.rows)
     terminal.focus()
+    return true
   } catch (error) {
     session.connecting = false
     session.closed = true
     session.closedReason = '重新连接失败'
     session.terminal.write(`\r\n\x1b[31m[重新连接失败] ${String(error)}\x1b[0m\r\n`)
     syncSessionFlags()
+    return false
   }
 }
 
@@ -395,6 +457,9 @@ async function closeSession(uiId: string) {
   if (index < 0) return
   const session = sessions.value[index]
   const serverId = session.serverId
+  // 用户主动关闭：标记后不再触发自动重连，并清掉待执行的重连定时器
+  session.userClosed = true
+  cancelAutoReconnect(session)
   if (session.popoutLabel) {
     const popped = await WebviewWindow.getByLabel(session.popoutLabel)
     await popped?.close()
@@ -869,9 +934,11 @@ onMounted(async () => {
       const reason = event.payload.idleTimeout ? '空闲超时，SSH 已自动断开' : '会话已断开'
       session.closedReason = reason
       session.terminal.write(
-        `\r\n\x1b[31m[${reason}]\x1b[0m\r\n\x1b[33m按回车键或点击「重新连接」可恢复会话\x1b[0m\r\n`
+        `\r\n\x1b[31m[${reason}]\x1b[0m\r\n\x1b[33m将自动重连，按回车键或点击「重新连接」可立即恢复\x1b[0m\r\n`
       )
       syncSessionFlags()
+      // 断开后若未主动关闭会话，按指数退避自动重连
+      scheduleAutoReconnect(session.uiId)
     })
   )
 
@@ -895,6 +962,7 @@ onUnmounted(() => {
   for (const observer of terminalObservers.values()) observer.disconnect()
   terminalObservers.clear()
   for (const session of sessions.value) {
+    cancelAutoReconnect(session)
     if (session.sessionId) api.terminalClose(session.sessionId)
     session.zmodem?.dispose()
     session.terminal.dispose()
@@ -1000,8 +1068,8 @@ onUnmounted(() => {
               </div>
               <div v-else-if="session.closed" class="term-closed">
                 <div class="term-closed-text">{{ session.closedReason || '会话已断开' }}</div>
-                <el-button type="primary" size="small" @click="reconnectSession(session.uiId)">重新连接</el-button>
-                <div class="term-closed-hint">按回车键也可重新连接</div>
+                <el-button type="primary" size="small" @click="manualReconnect(session.uiId)">重新连接</el-button>
+                <div class="term-closed-hint">正在自动重连，按回车键或点击「重新连接」可立即恢复</div>
               </div>
               <div :id="`term-${session.uiId}`" class="terminal-container" :class="{ 'is-connecting': session.connecting }" @contextmenu="onTerminalContextMenu" />
             </div>

@@ -262,7 +262,8 @@ pub async fn connect(config: &AppConfig, server_id: &str) -> Result<SshConnectio
 fn terminal_keepalive(minutes: u32) -> Option<Duration> {
     // 只要没开启「空闲自动断开」，就持续发送 SSH 协议心跳，
     // 避免终端长时间无输入时被网络设备 / 远端 sshd 判定空闲而断开。
-    (minutes == 0).then_some(Duration::from_secs(30))
+    // 间隔取 15s：不少 sshd/网关的空闲阈值就是 30s，30s 心跳会与之打平而抢不过。
+    (minutes == 0).then_some(Duration::from_secs(15))
 }
 
 pub async fn connect_terminal(
@@ -842,7 +843,7 @@ mod tests {
 
     #[test]
     fn terminal_keepalive_enabled_when_no_idle_timeout() {
-        assert_eq!(terminal_keepalive(0), Some(Duration::from_secs(30)));
+        assert_eq!(terminal_keepalive(0), Some(Duration::from_secs(15)));
         assert_eq!(terminal_keepalive(5), None);
     }
 

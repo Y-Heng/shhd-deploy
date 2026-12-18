@@ -319,7 +319,7 @@ async function copyRecentLogs() {
         </el-form-item>
         <el-form-item v-if="sshIdleMinutes === 0" label="SSH 心跳">
           <el-tag type="success" effect="plain">自动开启</el-tag>
-          <span class="form-hint">每 30 秒发送协议心跳保活，长时间无输入也不会被断开</span>
+          <span class="form-hint">每 15 秒发送协议心跳保活，长时间无输入也不会被断开</span>
         </el-form-item>
         <el-form-item>
           <el-button class="ssh-save-button" type="primary" native-type="submit" :loading="savingSshIdle">保存 SSH 设置</el-button>
