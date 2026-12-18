@@ -8,3 +8,5 @@ app-icon.png
 
 .trae/
 .trae-html-share-packages
+
+.DS_Store
