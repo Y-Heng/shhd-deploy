@@ -1068,7 +1068,7 @@ onUnmounted(() => {
               </div>
               <div v-else-if="session.closed" class="term-closed">
                 <div class="term-closed-text">{{ session.closedReason || '会话已断开' }}</div>
-                <el-button type="primary" size="small" @click="manualReconnect(session.uiId)">重新连接</el-button>
+                <button type="button" class="term-reconnect-btn" @click="manualReconnect(session.uiId)">重新连接</button>
                 <div class="term-closed-hint">正在自动重连，按回车键或点击「重新连接」可立即恢复</div>
               </div>
               <div :id="`term-${session.uiId}`" class="terminal-container" :class="{ 'is-connecting': session.connecting }" @contextmenu="onTerminalContextMenu" />
@@ -1528,8 +1528,22 @@ onUnmounted(() => {
   pointer-events: none;
 }
 
-.term-closed .el-button {
+.term-reconnect-btn {
   pointer-events: auto;
+  height: 28px;
+  padding: 0 14px;
+  border-radius: var(--app-radius, 8px);
+  border: 1px solid var(--term-accent);
+  background: var(--term-accent-dim);
+  color: var(--term-accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.term-reconnect-btn:hover {
+  background: var(--term-accent);
+  color: var(--term-bg);
 }
 
 .term-closed-text {

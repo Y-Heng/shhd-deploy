@@ -22,6 +22,7 @@ export const api = {
   saveConfig: (config: AppConfig) => invoke<void>("save_config", { config }),
   setSshIdleTimeout: (minutes: number) =>
     invoke<void>("set_ssh_idle_timeout", { minutes }),
+  setSshKeepalive: (enabled: boolean) => invoke<void>("set_ssh_keepalive", { enabled }),
   setSshSudo: (enabled: boolean) => invoke<void>("set_ssh_sudo", { enabled }),
   setDesktopIcon: (path: string | null) => invoke<void>("set_desktop_icon", { path }),
   hasCustomDesktopIcon: () => invoke<boolean>("has_custom_desktop_icon"),

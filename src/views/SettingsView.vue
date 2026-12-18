@@ -20,11 +20,13 @@ const targetScope = ref<'all' | 'custom'>('all')
 const logDirPath = ref('')
 const helpDialogVisible = ref(false)
 const sshIdleMinutes = ref<number | undefined>(0)
+const sshKeepalive = ref(false)
 const sshSudoEnabled = ref(false)
 const isWindows = navigator.userAgent.includes('Windows')
 const customDesktopIcon = ref(false)
 const savingDesktopIcon = ref(false)
 const savingSshIdle = ref(false)
+const savingSshKeepalive = ref(false)
 const savingSshSudo = ref(false)
 const terminalShortcuts = ref({ ...getTerminalShortcuts() })
 
@@ -76,6 +78,7 @@ function ensureLoggingConfig() {
 async function reloadConfig() {
   config.value = await api.getConfig()
   sshIdleMinutes.value = config.value.sshIdleTimeoutMinutes ?? 0
+  sshKeepalive.value = config.value.sshKeepaliveWhenIdle ?? false
   sshSudoEnabled.value = config.value.sshSudoEnabled ?? false
   ensureLoggingConfig()
   configText.value = JSON.stringify(config.value, null, 2)
@@ -102,6 +105,26 @@ async function saveSshIdle() {
     ElMessage.error(`保存 SSH 设置失败：${error}`)
   } finally {
     savingSshIdle.value = false
+  }
+}
+
+/** 切换「空闲心跳保活」开关：保存并落盘，重新连接后生效 */
+async function updateSshKeepalive(value: boolean | string | number) {
+  const enabled = value === true
+  savingSshKeepalive.value = true
+  try {
+    await api.setSshKeepalive(enabled)
+    sshKeepalive.value = enabled
+    if (config.value) {
+      config.value.sshKeepaliveWhenIdle = enabled
+      configText.value = JSON.stringify(config.value, null, 2)
+    }
+    ElMessage.success(enabled ? '已开启空闲心跳保活，重新连接后生效' : '已关闭空闲心跳保活')
+  } catch (error) {
+    sshKeepalive.value = !enabled
+    ElMessage.error(`保存失败：${error}`)
+  } finally {
+    savingSshKeepalive.value = false
   }
 }
 
@@ -317,14 +340,14 @@ async function copyRecentLogs() {
           <el-input-number v-model="sshIdleMinutes" :min="0" :max="0xffffffff" :step="1" :precision="0" :disabled="savingSshIdle" />
           <span class="form-hint">分钟（0 表示不自动断开）</span>
         </el-form-item>
-        <el-form-item v-if="sshIdleMinutes === 0" label="SSH 心跳">
-          <el-tag type="success" effect="plain">自动开启</el-tag>
-          <span class="form-hint">每 15 秒发送协议心跳保活，长时间无输入也不会被断开</span>
+        <el-form-item label="空闲心跳保活">
+          <el-switch :model-value="sshKeepalive" :loading="savingSshKeepalive" @change="updateSshKeepalive" />
+          <span class="form-hint">默认关闭。开启后每 15 秒发送协议心跳，降低长时间空闲被服务器踢下线的概率（需重新连接生效）</span>
         </el-form-item>
         <el-form-item>
           <el-button class="ssh-save-button" type="primary" native-type="submit" :loading="savingSshIdle">保存 SSH 设置</el-button>
         </el-form-item>
-        <div class="permission-description">空闲时限保存后立即生效，心跳设置在重新连接后生效。协议心跳保活连接，降低长时间空闲掉线的概率。</div>
+        <div class="permission-description">空闲时限保存后立即生效；心跳保活默认关闭，开启后重新连接生效。若无需长时间挂机，保持关闭即可。</div>
       </el-form>
       <el-divider />
       <el-form label-width="130px">

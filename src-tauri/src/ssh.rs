@@ -259,11 +259,11 @@ pub async fn connect(config: &AppConfig, server_id: &str) -> Result<SshConnectio
     connect_inner(config, server_id, 0, None, Some(Duration::from_secs(15))).await
 }
 
-fn terminal_keepalive(minutes: u32) -> Option<Duration> {
-    // 只要没开启「空闲自动断开」，就持续发送 SSH 协议心跳，
-    // 避免终端长时间无输入时被网络设备 / 远端 sshd 判定空闲而断开。
-    // 间隔取 15s：不少 sshd/网关的空闲阈值就是 30s，30s 心跳会与之打平而抢不过。
-    (minutes == 0).then_some(Duration::from_secs(15))
+fn terminal_keepalive(keepalive_when_idle: bool) -> Option<Duration> {
+    // 默认不发送心跳：多数用户不需要长时间挂机保活，
+    // 仅当用户在设置里显式开启时才发送协议心跳，避免多余流量、被安全设备判为异常。
+    // 间隔取 15s：不少 sshd / 网关的空闲阈值就是 30s。
+    keepalive_when_idle.then_some(Duration::from_secs(15))
 }
 
 pub async fn connect_terminal(
@@ -271,7 +271,7 @@ pub async fn connect_terminal(
     server_id: &str,
     slots: Arc<tokio::sync::Semaphore>,
 ) -> Result<SshConnection> {
-    let interval = terminal_keepalive(config.ssh_idle_timeout_minutes);
+    let interval = terminal_keepalive(config.ssh_keepalive_when_idle);
     connect_inner(config, server_id, 0, Some(slots), interval).await
 }
 
@@ -842,9 +842,9 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn terminal_keepalive_enabled_when_no_idle_timeout() {
-        assert_eq!(terminal_keepalive(0), Some(Duration::from_secs(15)));
-        assert_eq!(terminal_keepalive(5), None);
+    fn terminal_keepalive_only_when_opted_in() {
+        assert_eq!(terminal_keepalive(false), None);
+        assert_eq!(terminal_keepalive(true), Some(Duration::from_secs(15)));
     }
 
     fn sample_script() -> String {

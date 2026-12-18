@@ -235,6 +235,8 @@ export interface AppConfig {
   quickCommands?: QuickCommand[];
   logging?: LoggingConfig;
   sshIdleTimeoutMinutes?: number;
+  /** 终端空闲时发送 SSH 协议心跳保活（默认关闭） */
+  sshKeepaliveWhenIdle?: boolean;
   /** 所有远端命令统一使用 sudo 提权执行（仅 Linux 生效） */
   sshSudoEnabled?: boolean;
   /** SFTP 公共远端快捷目录 */

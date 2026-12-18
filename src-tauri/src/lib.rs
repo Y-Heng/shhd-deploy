@@ -104,6 +104,19 @@ async fn set_ssh_idle_timeout(state: State<'_, AppState>, minutes: u32) -> Resul
     Ok(())
 }
 
+/// 切换终端空闲心跳保活开关；保存失败时回滚内存中的值。新连接生效。
+#[tauri::command]
+async fn set_ssh_keepalive(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let mut config = state.config.write().await;
+    let previous = config.ssh_keepalive_when_idle;
+    config.ssh_keepalive_when_idle = enabled;
+    if let Err(error) = config::save(&config) {
+        config.ssh_keepalive_when_idle = previous;
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
 /// 切换「命令使用 sudo」开关；保存失败时回滚内存中的值
 #[tauri::command]
 async fn set_ssh_sudo(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
@@ -1053,6 +1066,7 @@ pub fn run() {
             get_config,
             save_config,
             set_ssh_idle_timeout,
+            set_ssh_keepalive,
             set_ssh_sudo,
             shortcut_icon::set_desktop_icon,
             shortcut_icon::has_custom_desktop_icon,
