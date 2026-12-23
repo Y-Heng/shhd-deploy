@@ -7,6 +7,7 @@ use base64::Engine;
 use russh::client::{self, Handle};
 use russh::keys::{key, load_secret_key};
 use russh::ChannelMsg;
+use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -152,10 +153,15 @@ pub fn describe_connection(conn: &SshConnection) -> String {
     }
 }
 
-fn client_config(keepalive_interval: Option<Duration>) -> Arc<client::Config> {
+fn client_config(keepalive: Option<(Duration, usize)>) -> Arc<client::Config> {
+    // keepalive_max 仅在 keepalive_interval 为 Some 时生效（russh 只在心跳定时器触发时检查）
+    let (keepalive_interval, keepalive_max) = match keepalive {
+        Some((interval, max)) => (Some(interval), max),
+        None => (None, 3),
+    };
     Arc::new(client::Config {
         keepalive_interval,
-        keepalive_max: 3,
+        keepalive_max,
         // 网络保活单独运行，终端空闲超时由终端会话处理。
         inactivity_timeout: None,
         // 加大窗口与单包，利于 RDP / 大流量转发
@@ -165,12 +171,25 @@ fn client_config(keepalive_interval: Option<Duration>) -> Arc<client::Config> {
     })
 }
 
+/// 在已建立的 TCP 连接上开启系统级保活（SO_KEEPALIVE）
+fn apply_tcp_keepalive(stream: &tokio::net::TcpStream, idle: Option<Duration>) {
+    let Some(idle) = idle else { return };
+    let idles = idle.max(Duration::from_secs(1));
+    let keepalive = TcpKeepalive::new().with_time(idles).with_interval(idles);
+    let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
+}
+
 /// 直连 TCP 并关闭 Nagle，降低交互延迟（RDP / 隧道转发关键）
-async fn connect_tcp_nodelay(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
+async fn connect_tcp_nodelay(
+    host: &str,
+    port: u16,
+    tcp_keepalive: Option<Duration>,
+) -> Result<tokio::net::TcpStream> {
     let stream = tokio::net::TcpStream::connect((host, port))
         .await
         .with_context(|| format!("TCP 连接 {}:{} 失败", host, port))?;
     let _ = stream.set_nodelay(true);
+    apply_tcp_keepalive(&stream, tcp_keepalive);
     Ok(stream)
 }
 
@@ -253,17 +272,26 @@ pub fn explain_connect_error(error: &anyhow::Error, server: &ServerConfig) -> St
     format!("连接服务器 {}（{}）失败：{}{}", server.name, address, raw, rdp_hint)
 }
 
+/// 保活策略来源：区分「通用连接沿用固定心跳」与「终端按每台服务器配置保活」
+#[derive(Clone, Copy)]
+enum KeepaliveSource {
+    /// 每一跳都使用固定配置（通用连接，沿用旧行为）
+    Fixed(Option<(Duration, usize)>),
+    /// 每一跳按各自服务器的保活配置
+    PerServer,
+}
+
 /// 建立到目标服务器的连接；jump_server_id 存在时递归先连跳板机，
 /// 再在跳板机上开 direct-tcpip 通道抵达目标
 pub async fn connect(config: &AppConfig, server_id: &str) -> Result<SshConnection> {
-    connect_inner(config, server_id, 0, None, Some(Duration::from_secs(15))).await
-}
-
-fn terminal_keepalive(keepalive_when_idle: bool) -> Option<Duration> {
-    // 默认不发送心跳：多数用户不需要长时间挂机保活，
-    // 仅当用户在设置里显式开启时才发送协议心跳，避免多余流量、被安全设备判为异常。
-    // 间隔取 15s：不少 sshd / 网关的空闲阈值就是 30s。
-    keepalive_when_idle.then_some(Duration::from_secs(15))
+    connect_inner(
+        config,
+        server_id,
+        0,
+        None,
+        KeepaliveSource::Fixed(Some((Duration::from_secs(15), 3))),
+    )
+    .await
 }
 
 pub async fn connect_terminal(
@@ -271,8 +299,23 @@ pub async fn connect_terminal(
     server_id: &str,
     slots: Arc<tokio::sync::Semaphore>,
 ) -> Result<SshConnection> {
-    let interval = terminal_keepalive(config.ssh_keepalive_when_idle);
-    connect_inner(config, server_id, 0, Some(slots), interval).await
+    connect_inner(config, server_id, 0, Some(slots), KeepaliveSource::PerServer).await
+}
+
+/// 取某一跳应使用的心跳配置
+fn hop_keepalive(server: &ServerConfig, source: KeepaliveSource) -> Option<(Duration, usize)> {
+    match source {
+        KeepaliveSource::Fixed(value) => value,
+        KeepaliveSource::PerServer => server.keepalive.ssh_heartbeat(),
+    }
+}
+
+/// 取某一跳应使用的 TCP 层保活配置
+fn hop_tcp_keepalive(server: &ServerConfig, source: KeepaliveSource) -> Option<Duration> {
+    match source {
+        KeepaliveSource::Fixed(_) => None,
+        KeepaliveSource::PerServer => server.keepalive.tcp_idle(),
+    }
 }
 
 async fn connect_inner(
@@ -280,7 +323,7 @@ async fn connect_inner(
     server_id: &str,
     depth: u8,
     terminal_slots: Option<Arc<tokio::sync::Semaphore>>,
-    keepalive_interval: Option<Duration>,
+    keepalive_source: KeepaliveSource,
 ) -> Result<SshConnection> {
     if depth > 4 {
         bail!("跳板机链过深或存在循环引用");
@@ -290,16 +333,18 @@ async fn connect_inner(
         host_key_id: format!("{}:{}", server.host, server.port),
         terminal_slots,
     };
+    let keepalive = hop_keepalive(&server, keepalive_source);
 
     let (mut handle, parents, jump_server) = match &server.jump_server_id {
         None => {
-            let stream = match connect_tcp_nodelay(&server.host, server.port).await {
+            let tcp_keepalive = hop_tcp_keepalive(&server, keepalive_source);
+            let stream = match connect_tcp_nodelay(&server.host, server.port, tcp_keepalive).await {
                 Ok(stream) => stream,
                 Err(error) => {
                     bail!("{}", explain_connect_error(&error, &server));
                 }
             };
-            let handle = match client::connect_stream(client_config(keepalive_interval), stream, handler).await {
+            let handle = match client::connect_stream(client_config(keepalive), stream, handler).await {
                 Ok(value) => value,
                 Err(error) => {
                     bail!("{}", explain_connect_error(&anyhow!("{}", error), &server));
@@ -308,7 +353,7 @@ async fn connect_inner(
             (handle, Vec::new(), None)
         }
         Some(jump_id) => {
-            let jump_conn = Box::pin(connect_inner(config, jump_id, depth + 1, None, keepalive_interval)).await?;
+            let jump_conn = Box::pin(connect_inner(config, jump_id, depth + 1, None, keepalive_source)).await?;
             let jump_server = jump_conn.server.clone();
             let channel = jump_conn
                 .handle
@@ -325,7 +370,7 @@ async fn connect_inner(
                         &server
                     ))
                 })?;
-            let handle = client::connect_stream(client_config(keepalive_interval), channel.into_stream(), handler)
+            let handle = client::connect_stream(client_config(keepalive), channel.into_stream(), handler)
                 .await
                 .map_err(|error| {
                     anyhow!(explain_connect_error(
@@ -838,14 +883,8 @@ pub async fn upload_through_jump(
 
 #[cfg(test)]
 mod tests {
-    use super::{jump_intranet_copy_script, terminal_keepalive};
+    use super::jump_intranet_copy_script;
     use std::time::Duration;
-
-    #[test]
-    fn terminal_keepalive_only_when_opted_in() {
-        assert_eq!(terminal_keepalive(false), None);
-        assert_eq!(terminal_keepalive(true), Some(Duration::from_secs(15)));
-    }
 
     fn sample_script() -> String {
         jump_intranet_copy_script(

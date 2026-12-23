@@ -297,6 +297,11 @@ impl TerminalManager {
         let task_session_id = session_id.clone();
         let manager = Arc::downgrade(self);
         let mut idle_settings = self.idle_timeout_minutes.subscribe();
+        // 该服务器的「空闲活跃命令」设置（默认关闭）
+        let active_command = config
+            .find_server(server_id)
+            .ok()
+            .and_then(|server| server.keepalive.active_command());
         tokio::spawn(async move {
             // 持有 SSH 连接及其跳板链，直到终端会话关闭。
             let mut channel = channel;
@@ -305,6 +310,9 @@ impl TerminalManager {
             let mut pending_output = None;
             let mut last_activity = tokio::time::Instant::now();
             let mut idle_timeout = false;
+            let mut active_cmd_deadline = active_command
+                .as_ref()
+                .map(|(interval, _)| tokio::time::Instant::now() + *interval);
             loop {
                 let boot_deadline = win_boot.as_ref().and_then(|boot| boot.deadline());
                 let idle_minutes = *idle_settings.borrow_and_update();
@@ -314,6 +322,9 @@ impl TerminalManager {
                         match &message {
                             Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
                                 last_activity = tokio::time::Instant::now();
+                                active_cmd_deadline = active_command
+                                    .as_ref()
+                                    .map(|(interval, _)| last_activity + *interval);
                                 sequence = sequence.wrapping_add(1);
                                 let payload = TermDataPayload {
                                     session_id: task_session_id.clone(),
@@ -340,10 +351,16 @@ impl TerminalManager {
                         match command {
                             Some(TermCommand::Write(bytes)) => {
                                 last_activity = tokio::time::Instant::now();
+                                active_cmd_deadline = active_command
+                                    .as_ref()
+                                    .map(|(interval, _)| last_activity + *interval);
                                 if channel.data(&bytes[..]).await.is_err() { break; }
                             }
                             Some(TermCommand::WriteRaw(bytes, reply)) => {
                                 last_activity = tokio::time::Instant::now();
+                                active_cmd_deadline = active_command
+                                    .as_ref()
+                                    .map(|(interval, _)| last_activity + *interval);
                                 let result = channel.data(&bytes[..]).await.map_err(|error| error.to_string());
                                 let failed = result.is_err();
                                 let _ = reply.send(result);
@@ -370,6 +387,19 @@ impl TerminalManager {
                         if *idle_settings.borrow() != idle_minutes { continue; }
                         idle_timeout = true;
                         break;
+                    }
+                    _ = async {
+                        if let Some(deadline) = active_cmd_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if pending_output.is_none() && boot_deadline.is_none() => {
+                        // 空闲达到设定间隔：发送活跃命令，保持会话/网关不判空闲
+                        if let Some((interval, bytes)) = &active_command {
+                            if channel.data(&bytes[..]).await.is_err() { break; }
+                            active_cmd_deadline = Some(tokio::time::Instant::now() + *interval);
+                        }
                     }
                     _ = async {
                         if let Some(deadline) = pending_output {

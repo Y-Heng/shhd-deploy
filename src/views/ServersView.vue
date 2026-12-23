@@ -24,7 +24,7 @@ import {
   moveGroupedItem,
   reorderGroups,
 } from "../composables/groupedDragSort";
-import type { AppConfig, DetectedOs, ServerConfig } from "../types";
+import type { AppConfig, DetectedOs, ServerConfig, ServerKeepaliveConfig } from "../types";
 
 const config = ref<AppConfig | null>(null);
 const dialogTesting = ref(false);
@@ -54,6 +54,21 @@ const rdpPresets = [
   { value: "default", label: "系统默认" },
 ];
 
+/** 该服务器的 SSH 保活默认值：总开关默认关闭，与后端 ServerKeepalive::default 一致 */
+function defaultKeepalive(): ServerKeepaliveConfig {
+  return {
+    enabled: false,
+    sshProtocol: true,
+    sshIntervalSeconds: 30,
+    sshMaxMisses: 3,
+    tcpEnabled: true,
+    tcpIdleSeconds: 60,
+    commandEnabled: false,
+    commandIntervalSeconds: 60,
+    command: "",
+  };
+}
+
 const editForm = reactive<ServerConfig>({
   id: "",
   name: "",
@@ -67,6 +82,7 @@ const editForm = reactive<ServerConfig>({
   rdpPreset: "1080p",
   sftpRemoteShortcuts: [],
   sftpLocalShortcuts: [],
+  keepalive: defaultKeepalive(),
 });
 
 const groupedServers = computed(() => {
@@ -280,6 +296,7 @@ function openAddDialog() {
     rdpPreset: "1080p",
     sftpRemoteShortcuts: [],
     sftpLocalShortcuts: [],
+    keepalive: defaultKeepalive(),
   });
   dialogVisible.value = true;
 }
@@ -291,6 +308,8 @@ function openEditDialog(server: ServerConfig) {
   if (!editForm.rdpPreset) editForm.rdpPreset = "1080p";
   if (!editForm.sftpRemoteShortcuts) editForm.sftpRemoteShortcuts = [];
   if (!editForm.sftpLocalShortcuts) editForm.sftpLocalShortcuts = [];
+  // 旧配置没有 keepalive：用默认值补齐，避免表单绑定到 undefined
+  editForm.keepalive = { ...defaultKeepalive(), ...(editForm.keepalive ?? {}) };
   dialogVisible.value = true;
 }
 
@@ -650,6 +669,82 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
             />
           </el-select>
         </el-form-item>
+        <el-divider content-position="left">SSH 保活</el-divider>
+        <el-form-item label="保活开关">
+          <el-switch v-model="editForm.keepalive!.enabled" />
+          <div class="form-hint">
+            默认关闭。开启后可降低长时间空闲被服务器/网关断开连接的概率（保存后重新连接生效）
+          </div>
+        </el-form-item>
+        <template v-if="editForm.keepalive!.enabled">
+          <el-form-item label="协议心跳">
+            <el-switch v-model="editForm.keepalive!.sshProtocol" />
+            <span class="form-hint">发送 keepalive@openssh.com 心跳</span>
+          </el-form-item>
+          <template v-if="editForm.keepalive!.sshProtocol">
+            <el-form-item label="心跳间隔">
+              <el-input-number
+                v-model="editForm.keepalive!.sshIntervalSeconds"
+                :min="1"
+                :max="3600"
+                :precision="0"
+                controls-position="right"
+                style="width: 160px"
+              />
+              <span class="form-hint">秒</span>
+            </el-form-item>
+            <el-form-item label="断线判定">
+              <el-input-number
+                v-model="editForm.keepalive!.sshMaxMisses"
+                :min="1"
+                :max="30"
+                :precision="0"
+                controls-position="right"
+                style="width: 160px"
+              />
+              <span class="form-hint">连续多少次无响应判定断线</span>
+            </el-form-item>
+          </template>
+          <el-form-item label="TCP 保活">
+            <el-switch v-model="editForm.keepalive!.tcpEnabled" />
+            <span class="form-hint">启用系统级 SO_KEEPALIVE 探测链路</span>
+          </el-form-item>
+          <el-form-item v-if="editForm.keepalive!.tcpEnabled" label="TCP 空闲">
+            <el-input-number
+              v-model="editForm.keepalive!.tcpIdleSeconds"
+              :min="1"
+              :max="3600"
+              :precision="0"
+              controls-position="right"
+              style="width: 160px"
+            />
+            <span class="form-hint">秒无数据后开始探测</span>
+          </el-form-item>
+          <el-form-item label="活跃命令">
+            <el-switch v-model="editForm.keepalive!.commandEnabled" />
+            <span class="form-hint">空闲时定时发送命令保持会话活跃</span>
+          </el-form-item>
+          <template v-if="editForm.keepalive!.commandEnabled">
+            <el-form-item label="命令间隔">
+              <el-input-number
+                v-model="editForm.keepalive!.commandIntervalSeconds"
+                :min="1"
+                :max="3600"
+                :precision="0"
+                controls-position="right"
+                style="width: 160px"
+              />
+              <span class="form-hint">秒</span>
+            </el-form-item>
+            <el-form-item label="命令内容">
+              <el-input
+                v-model="editForm.keepalive!.command"
+                placeholder="如 echo keepalive"
+              />
+              <div class="form-hint">发送时自动补回车；建议使用无副作用的命令</div>
+            </el-form-item>
+          </template>
+        </template>
       </el-form>
       <template #footer>
         <el-button :loading="dialogTesting" :disabled="dialogTesting" @click="testDraftConnection">测试连接</el-button>

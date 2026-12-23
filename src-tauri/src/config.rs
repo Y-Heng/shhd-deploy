@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// 服务器操作系统类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +27,80 @@ pub enum AuthConfig {
         #[serde(default)]
         passphrase: Option<String>,
     },
+}
+
+/// 单台服务器的 SSH 保活设置（默认关闭，仅需要长时间挂机时开启）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServerKeepalive {
+    /// 总开关：关闭时不做任何保活
+    pub enabled: bool,
+    /// 发送 SSH 协议心跳（keepalive@openssh.com）
+    pub ssh_protocol: bool,
+    /// SSH 协议心跳间隔（秒）
+    pub ssh_interval_seconds: u32,
+    /// 连续多少次心跳无响应判定断线
+    pub ssh_max_misses: u32,
+    /// 开启操作系统 TCP 层保活（SO_KEEPALIVE）
+    pub tcp_enabled: bool,
+    /// TCP 保活空闲多久后开始探测（秒）
+    pub tcp_idle_seconds: u32,
+    /// 空闲时定时发送活跃命令
+    pub command_enabled: bool,
+    /// 活跃命令间隔（秒）
+    pub command_interval_seconds: u32,
+    /// 活跃命令内容（发送时会自动补一个回车）
+    pub command: String,
+}
+
+impl Default for ServerKeepalive {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ssh_protocol: true,
+            ssh_interval_seconds: 30,
+            ssh_max_misses: 3,
+            tcp_enabled: true,
+            tcp_idle_seconds: 60,
+            command_enabled: false,
+            command_interval_seconds: 60,
+            command: String::new(),
+        }
+    }
+}
+
+impl ServerKeepalive {
+    /// SSH 协议心跳配置 (间隔, 最大无响应次数)；未启用返回 None
+    pub fn ssh_heartbeat(&self) -> Option<(Duration, usize)> {
+        if !self.enabled || !self.ssh_protocol {
+            return None;
+        }
+        Some((
+            Duration::from_secs(u64::from(self.ssh_interval_seconds.max(1))),
+            self.ssh_max_misses as usize,
+        ))
+    }
+
+    /// TCP 层保活的空闲时长；未启用返回 None
+    pub fn tcp_idle(&self) -> Option<Duration> {
+        if !self.enabled || !self.tcp_enabled {
+            return None;
+        }
+        Some(Duration::from_secs(u64::from(self.tcp_idle_seconds.max(1))))
+    }
+
+    /// 空闲活跃命令 (间隔, 待发送字节)；未启用返回 None。命令末尾自动补回车。
+    pub fn active_command(&self) -> Option<(Duration, Vec<u8>)> {
+        if !self.enabled || !self.command_enabled {
+            return None;
+        }
+        let mut bytes = self.command.as_bytes().to_vec();
+        bytes.push(b'\r');
+        Some((
+            Duration::from_secs(u64::from(self.command_interval_seconds.max(1))),
+            bytes,
+        ))
+    }
 }
 
 /// 服务器配置
@@ -57,6 +132,9 @@ pub struct ServerConfig {
     /// 该服务器专属的本地快捷目录
     #[serde(default)]
     pub sftp_local_shortcuts: Vec<String>,
+    /// 该服务器的 SSH 保活设置
+    #[serde(default)]
+    pub keepalive: ServerKeepalive,
 }
 
 /// 隧道配置：本地端口 -> (经由服务器) -> 远端地址:端口
@@ -362,9 +440,6 @@ pub struct AppConfig {
     /// SSH 终端空闲断开时间（分钟，0 表示不自动断开）
     #[serde(default)]
     pub ssh_idle_timeout_minutes: u32,
-    /// 终端空闲时是否发送 SSH 协议心跳保活（默认关闭，仅按需开启）
-    #[serde(default)]
-    pub ssh_keepalive_when_idle: bool,
     /// 是否让所有远端命令统一用 sudo 提权执行（仅 Linux 生效，用登录密码自动提权）
     #[serde(default)]
     pub ssh_sudo_enabled: bool,
@@ -631,6 +706,7 @@ fn default_template() -> AppConfig {
                 rdp_preset: None,
                 sftp_remote_shortcuts: vec![],
                 sftp_local_shortcuts: vec![],
+                keepalive: ServerKeepalive::default(),
             },
             ServerConfig {
                 id: "win-48-5".into(),
@@ -648,6 +724,7 @@ fn default_template() -> AppConfig {
                 rdp_preset: None,
                 sftp_remote_shortcuts: vec![],
                 sftp_local_shortcuts: vec![],
+                keepalive: ServerKeepalive::default(),
             },
             ServerConfig {
                 id: "win-48-16".into(),
@@ -665,6 +742,7 @@ fn default_template() -> AppConfig {
                 rdp_preset: None,
                 sftp_remote_shortcuts: vec![],
                 sftp_local_shortcuts: vec![],
+                keepalive: ServerKeepalive::default(),
             },
             ServerConfig {
                 id: "win-0-10".into(),
@@ -682,6 +760,7 @@ fn default_template() -> AppConfig {
                 rdp_preset: None,
                 sftp_remote_shortcuts: vec![],
                 sftp_local_shortcuts: vec![],
+                keepalive: ServerKeepalive::default(),
             },
             ServerConfig {
                 id: "win-16-8".into(),
@@ -699,6 +778,7 @@ fn default_template() -> AppConfig {
                 rdp_preset: None,
                 sftp_remote_shortcuts: vec![],
                 sftp_local_shortcuts: vec![],
+                keepalive: ServerKeepalive::default(),
             },
             ServerConfig {
                 id: "linux-docker".into(),
@@ -716,6 +796,7 @@ fn default_template() -> AppConfig {
                 rdp_preset: None,
                 sftp_remote_shortcuts: vec![],
                 sftp_local_shortcuts: vec![],
+                keepalive: ServerKeepalive::default(),
             },
         ],
         tunnels: vec![
@@ -823,7 +904,6 @@ fn default_template() -> AppConfig {
         mcp: McpConfig::default(),
         logging: LoggingConfig::default(),
         ssh_idle_timeout_minutes: 0,
-        ssh_keepalive_when_idle: false,
         ssh_sudo_enabled: false,
         quick_commands: vec![
             QuickCommand {
@@ -852,11 +932,45 @@ fn default_template() -> AppConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::TunnelConfig;
+    use super::{ServerKeepalive, TunnelConfig};
     use std::net::{Ipv4Addr, SocketAddr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::{timeout, Duration};
+
+    #[test]
+    fn server_keepalive_defaults_off_and_derives_plans() {
+        let off = ServerKeepalive::default();
+        assert_eq!(off.ssh_heartbeat(), None);
+        assert_eq!(off.tcp_idle(), None);
+        assert_eq!(off.active_command(), None);
+
+        let on = ServerKeepalive {
+            enabled: true,
+            ..ServerKeepalive::default()
+        };
+        assert_eq!(on.ssh_heartbeat(), Some((Duration::from_secs(30), 3)));
+        assert_eq!(on.tcp_idle(), Some(Duration::from_secs(60)));
+        assert_eq!(on.active_command(), None, "活跃命令需单独开启");
+
+        let with_cmd = ServerKeepalive {
+            command_enabled: true,
+            command: "echo keepalive".into(),
+            command_interval_seconds: 0,
+            ..on.clone()
+        };
+        assert_eq!(
+            with_cmd.active_command(),
+            Some((Duration::from_secs(1), b"echo keepalive\r".to_vec())),
+            "间隔为 0 时兜底为 1 秒，命令末尾自动补回车"
+        );
+
+        let ssh_off = ServerKeepalive {
+            ssh_protocol: false,
+            ..on
+        };
+        assert_eq!(ssh_off.ssh_heartbeat(), None);
+    }
 
     #[tokio::test]
     async fn tunnel_binding_respects_lan_setting_and_legacy_config() {

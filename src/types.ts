@@ -13,6 +13,28 @@ export interface AuthConfig {
   passphrase?: string | null;
 }
 
+/** 单台服务器的 SSH 保活设置（默认全部关闭） */
+export interface ServerKeepaliveConfig {
+  /** 总开关：关闭时不做任何保活 */
+  enabled: boolean;
+  /** 发送 SSH 协议心跳（keepalive@openssh.com） */
+  sshProtocol: boolean;
+  /** SSH 协议心跳间隔（秒） */
+  sshIntervalSeconds: number;
+  /** 连续多少次心跳无响应判定断线 */
+  sshMaxMisses: number;
+  /** 开启系统 TCP 层保活（SO_KEEPALIVE） */
+  tcpEnabled: boolean;
+  /** TCP 保活空闲多久后开始探测（秒） */
+  tcpIdleSeconds: number;
+  /** 空闲时定时发送活跃命令 */
+  commandEnabled: boolean;
+  /** 活跃命令间隔（秒） */
+  commandIntervalSeconds: number;
+  /** 活跃命令内容（发送时自动补回车） */
+  command: string;
+}
+
 /** 一台可 SSH 的服务器（Windows 端口填 22，不是 RDP 3389） */
 export interface ServerConfig {
   id: string;
@@ -32,6 +54,8 @@ export interface ServerConfig {
   sftpRemoteShortcuts?: string[];
   /** 该服务器专属的本地快捷目录 */
   sftpLocalShortcuts?: string[];
+  /** 该服务器的 SSH 保活设置 */
+  keepalive?: ServerKeepaliveConfig;
 }
 
 /** 经跳板机的本地端口转发 */
@@ -235,8 +259,6 @@ export interface AppConfig {
   quickCommands?: QuickCommand[];
   logging?: LoggingConfig;
   sshIdleTimeoutMinutes?: number;
-  /** 终端空闲时发送 SSH 协议心跳保活（默认关闭） */
-  sshKeepaliveWhenIdle?: boolean;
   /** 所有远端命令统一使用 sudo 提权执行（仅 Linux 生效） */
   sshSudoEnabled?: boolean;
   /** SFTP 公共远端快捷目录 */
