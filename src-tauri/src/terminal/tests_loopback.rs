@@ -342,11 +342,17 @@ impl TestTerminal {
 
     /// 指定普通或 tmux 会话，所有测试都使用独立的临时主机指纹库。
     async fn open_mode(servers: Vec<ServerConfig>, tmux: bool) -> Self {
+        Self::open_with_options(servers, tmux, false).await
+    }
+
+    /// 通过应用的真实选项创建测试终端，按需启用 tmux 或自动 sudo。
+    async fn open_with_options(servers: Vec<ServerConfig>, tmux: bool, sudo: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let known_hosts = directory.path().join("known_hosts.json");
         let manager = Arc::new(TerminalManager::new(0));
         let config = Arc::new(RwLock::new(AppConfig {
             servers,
+            ssh_sudo_enabled: sudo,
             ..Default::default()
         }));
         let (tx, events) = mpsc::unbounded_channel();
@@ -461,6 +467,17 @@ impl TestTerminal {
             }
         }).await.is_err());
     }
+}
+
+/// 服务器只允许普通 shell 时，已要求提权的终端不能静默退回普通用户。
+#[tokio::test]
+async fn refused_sudo_exec_never_falls_back_to_an_unprivileged_shell() {
+    let server = LoopbackServer::start(None).await;
+    let mut terminal =
+        TestTerminal::open_with_options(vec![server.target(SERVER_ID, true)], false, true).await;
+    let status = terminal.phase(TerminalPhase::Closed).await;
+    assert!(status.reason.contains("拒绝 shell"));
+    terminal.manager.close(SESSION_ID).await;
 }
 
 /// 验证真实断线后的自动恢复、稳定会话 ID、输入代次校验及最新终端尺寸。
@@ -832,16 +849,69 @@ async fn openssh_bash_restores_directory_after_outage_and_timeout() {
         .await
         .unwrap();
     terminal.wait_for_screen("RESUME:/var!").await;
+    // 启用 errexit 后，提示符回调不能把上一条命令的失败状态变成额外一次退出。
     terminal
-        .write_raw(third.generation, b"TMOUT=5\r")
+        .write_raw(third.generation, b"TMOUT=5; set -e; false && :\r")
         .await
         .unwrap();
     terminal.wait_for_screen("$ ").await;
+    terminal
+        .write_raw(third.generation, b"printf 'STATUS:%d!\\n' \"$?\"; set +e\r")
+        .await
+        .unwrap();
+    terminal.wait_for_screen("STATUS:1!").await;
     terminal
         .write_raw(third.generation, b"exit\r")
         .await
         .unwrap();
     terminal.phase(TerminalPhase::Closed).await;
+    terminal.manager.close(SESSION_ID).await;
+}
+
+/// 使用仅 root 可进入的目录验证自动 sudo。只判断命令返回的身份与路径，避免提示符误报。
+#[tokio::test]
+#[ignore = "需要临时 OpenSSH 的 terminal 账号可免密 sudo，root 可进入 /opt/cgy2.0/service"]
+async fn openssh_sudo_restores_root_directory_after_timeout_and_outage() {
+    let mut terminal = TestTerminal::open_with_options(vec![openssh_target()], false, true).await;
+    let first = terminal.phase(TerminalPhase::Connected).await;
+    terminal.wait_for_screen("# ").await;
+    terminal
+        .write_raw(
+            first.generation,
+            b"cd /opt/cgy2.0/service && TMOUT=2 && printf 'START:%s:%s!\\n' \"$EUID\" \"$PWD\"\r",
+        )
+        .await
+        .unwrap();
+    terminal
+        .wait_for_screen("START:0:/opt/cgy2.0/service!")
+        .await;
+    let idle = terminal.phase(TerminalPhase::Idle).await;
+    assert_eq!(idle.generation, first.generation);
+    assert!(timeout(QUIET, terminal.events.recv()).await.is_err());
+    terminal.manager.retry(SESSION_ID).await.unwrap();
+    for generation in 2..=3 {
+        let connected = terminal.phase(TerminalPhase::Connected).await;
+        assert_eq!(connected.generation, generation);
+        let login = terminal.wait_for_screen("# ").await;
+        assert!(!login.contains("builtin cd") && !login.contains("PROMPT_COMMAND"));
+        terminal
+            .write_raw(
+                generation,
+                b"printf 'RESTORED:%s:%s!\\n' \"$EUID\" \"$PWD\"\r",
+            )
+            .await
+            .unwrap();
+        terminal
+            .wait_for_screen("RESTORED:0:/opt/cgy2.0/service!")
+            .await;
+        if generation == 2 {
+            terminal
+                .manager
+                .close_generation(SESSION_ID, generation)
+                .await;
+            terminal.phase(TerminalPhase::Recovering).await;
+        }
+    }
     terminal.manager.close(SESSION_ID).await;
 }
 

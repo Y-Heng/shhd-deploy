@@ -947,26 +947,26 @@ async fn open_transport(
         return Err(TerminalFailure::new("服务器拒绝 PTY 请求", false));
     }
     let tmux_name = session.state.lock().unwrap().status.tmux_name.clone();
-    let track_directory = tmux_name.is_none()
-        && conn.server.os == OsType::Linux
-        && conn.server.keepalive.enabled
-        && !conn.sudo_enabled;
+    let track_directory =
+        tmux_name.is_none() && conn.server.os == OsType::Linux && conn.server.keepalive.enabled;
     if let Some(name) = tmux_name {
         // 断网时旧客户端可能尚未超时，-D 只会分离本标签随机名称下的旧客户端。
         channel
             .exec(true, format!("tmux new-session -A -D -s {name}"))
             .await
-    } else if track_directory || (conn.sudo_enabled && conn.server.os == OsType::Linux) {
+    } else if track_directory {
         channel
             .exec(true, directory.login_command(conn.sudo_enabled))
             .await
+    } else if conn.sudo_enabled && conn.server.os == OsType::Linux {
+        channel.exec(true, "sudo -i").await
     } else {
         channel.request_shell(true).await
     }
     .map_err(|error| TerminalFailure::request("启动 shell", error))?;
     let mut accepted = wait_for_ssh_reply(&mut channel, "shell", &mut early_output).await?;
-    // 只在 SSH 明确拒绝 exec 时退回原生 shell。不得因登录脚本耗时或没有目录报告重复登录。
-    if track_directory && !accepted {
+    // 普通登录被明确拒绝 exec 时可退回原生 shell。要求 sudo 时不能静默切到普通账号。
+    if track_directory && !conn.sudo_enabled && !accepted {
         channel
             .request_shell(true)
             .await

@@ -293,7 +293,7 @@ async function exercise(page, url, screenshots) {
   assert.deepEqual((await calls("terminal_write")).map(call => [call.generation, call.data]), [[2, "x"]]);
 
   // 目录报告即便拆成两帧也应在 xterm 内不可见。用结尾的可见文本确认数据已实际渲染。
-  await data(id, "\x1b]6973;12345;0;L3R", 2);
+  await data(id, "\x1b]6973;12345;0;30;L3R", 2);
   await data(id, "tcAo=\x07prompt-ready", 2);
   await visibleText(".xterm-rows", "prompt-ready");
   // 空闲退出仅改变状态栏，连续的激活与点击只唤醒一次。
@@ -309,8 +309,9 @@ async function exercise(page, url, screenshots) {
   await page.evaluate(() => { window.dispatchEvent(new Event("focus")); window.dispatchEvent(new Event("focus")); });
   assert.equal((await calls("terminal_retry")).length, retriesOnIdleEntry + 1, "重复激活时只唤醒一次");
   await state(id, { phase: "connected", generation: 3, reason: "" });
-  await data(id, "After idle resume\r\n", 3);
-  await visibleText(".xterm-rows", "After idle resume");
+  await data(id, "\x1b]6973;67890;0;30;L29wdC9jZ3kyLjAvc2VydmljZQo=\x07(base) root@localhost:/opt/cgy2.0/service# ", 3);
+  await visibleText(".xterm-rows", "root@localhost:/opt/cgy2.0/service#");
+  assert.doesNotMatch(await pane.locator(".xterm-rows").innerText(), /67890|L29wdC9j|PROMPT_COMMAND|重连|恢复连接/);
   await state(id, { phase: "idle", keepalive: false, reason: "空闲已退出" });
   const retriesBeforeDisabledIdle = (await calls("terminal_retry")).length;
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));

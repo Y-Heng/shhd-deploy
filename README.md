@@ -18,7 +18,11 @@
 
 网络中断或电脑休眠后，客户端在原标签后台自动恢复，状态只显示在终端状态栏，保留本地滚动记录和窗口大小。重试从 1 秒逐步延长到 30 秒，恢复联网时会提前尝试。关闭标签即停止。已弹出的窗口关闭后会将该标签交还主窗口。普通 SSH 不再对远端 Shell 退出自动重连。
 
-恢复期间输入暂停，不缓存或重放命令、粘贴内容及文件传输。普通连接会重新登录，远端进程可能丢失；主动执行 exit、认证失败、主机指纹异常或连接配置变化时不会自动登录。普通 Linux Bash 开启保活后请新建会话：登录配置支持 PROMPT_COMMAND 缺省钩子且有 base64、并且未开启自动 sudo 时，重连会尝试恢复原工作目录。若服务器以 TMOUT 注销会话，不会反复登录；识别为空闲退出后，切回该终端或点击终端即可唤醒，也可按 Enter。
+恢复期间会暂停输入，不会补发命令、粘贴内容或文件传输。普通 SSH 重新登录时，远端进程可能丢失。主动执行 `exit`、认证失败、主机指纹异常或连接配置变化时不会自动登录。
+
+**恢复工作目录**　开启保活后新建 Linux Bash 终端。客户端在登录配置加载完毕后，给 `PROMPT_COMMAND` 追加目录报告。原有提示符命令在当前 Shell 继续执行，组合后的命令不会导出给子 Shell。断线重连或空闲唤醒时，会尝试在同一用户下回到上次提示符所在的目录。若识别到 Bash 因 `TMOUT` 自动注销，客户端会等待你切回标签、点击终端或按 Enter，不会反复登录。
+
+远端需提供系统 `base64`、`/dev/fd` 和可修改的 `PROMPT_COMMAND`。使用应用的自动 sudo 时，还需提供 `getent`、`id` 并允许 `sudo -H` 启动 `/bin/sh`。如需密码，请按 sudo 提示输入。若服务器只允许 `sudo -i`，可关闭该服务器的保活并新建终端，继续使用原登录方式。手动用 `su` 或 `sudo` 进入的子 Shell、服务器脚本替换的 Shell、已被删除或无权进入的目录，均无法保证恢复。
 
 - `Ctrl+Shift+P` 打开快速切换，可同时搜索分组、名称、地址和账号。上下键选择，回车确认。
 - `Ctrl+Shift+F` 查找当前标签的输出。支持区分大小写、全字匹配，`Enter` 和 `Shift+Enter` 向后或向前查找，`Esc` 返回终端。上滚查看历史后，点「回到最新」继续跟随输出。
@@ -115,9 +119,9 @@ npm run tauri build  # 打包生成安装程序
 
 运行 `npm run test:backup` 和 `npm run test:terminal` 可检查备份逻辑与终端界面。首次运行终端界面测试前执行 `npx playwright install chromium`；`test:terminal` 会启动本地 Vite 和 Chromium，使用模拟配置与 Tauri 事件检查界面、快捷键、断线恢复和窗口交接，不读取个人服务器配置。
 
-在 `src-tauri` 目录运行 `cargo test --locked --lib terminal::tests_loopback -- --ignored --skip openssh_`，可运行回环 SSH 测试并跳过两个 OpenSSH 测试。
+在 `src-tauri` 目录运行 `cargo test --locked --lib terminal::tests_loopback -- --ignored --skip openssh_`，可运行回环 SSH 测试并跳过三个 OpenSSH 测试。
 
-要验证普通 Bash 真实重连与超时、以及 tmux 原进程恢复，另备仅监听本机回环端口的临时 OpenSSH 服务，配置可用密码登录的普通用户 `terminal`、Bash 和 tmux。在当前终端设置环境变量 `KURUMI_TEST_SSH_PORT` 和 `KURUMI_TEST_SSH_PASSWORD`，随后在 `src-tauri` 运行 `cargo test --locked --lib openssh_ -- --ignored`。测试会在临时主机验证 Bash 重连/超时及 tmux 会话恢复，使用后请销毁测试环境。
+要验证普通 Bash 真实重连与超时、自动 sudo 的 root 目录恢复，以及 tmux 原进程恢复，另备隔离且仅监听本机回环端口的临时 OpenSSH 服务。安装 Bash 和 tmux，为普通用户 `terminal` 配置密码登录和免密 sudo。两个账号的登录 Shell 均设为 Bash，并创建仅 root 可访问的目录 `/opt/cgy2.0/service`。建议为普通账号和 root 分别设置标量和数组形式的 `PROMPT_COMMAND`，验证原有提示符配置仍能生效。在当前终端设置环境变量 `KURUMI_TEST_SSH_PORT` 和 `KURUMI_TEST_SSH_PASSWORD`，随后在 `src-tauri` 运行 `cargo test --locked --lib openssh_ -- --ignored`。三个 OpenSSH 用例会验证 Bash 重连/超时、自动 sudo 下 root 目录恢复及 tmux 会话恢复，使用后请销毁测试环境。
 
 ### 交给同事打包
 

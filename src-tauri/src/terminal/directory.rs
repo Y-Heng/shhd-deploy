@@ -7,15 +7,23 @@ use tokio::time::Instant;
 
 const OSC_ID: &str = "6973";
 const MAX_PATH_BYTES: usize = 4095;
-const MAX_TIMEOUT_DIGITS: usize = 10;
-// Bash 的 pwd 在路径之后输出一个换行符，容量需包含该字符。
-const MAX_PAYLOAD_BYTES: usize = MAX_TIMEOUT_DIGITS + 1 + (MAX_PATH_BYTES + 1).div_ceil(3) * 4;
+const MAX_DECIMAL_DIGITS: usize = 10;
+// EUID 和 TMOUT 各有一处分隔符，pwd 输出还需容纳末尾换行。
+const MAX_PAYLOAD_BYTES: usize =
+    2 * (MAX_DECIMAL_DIGITS + 1) + (MAX_PATH_BYTES + 1).div_ceil(3) * 4;
 const IDLE_REPORT_TOLERANCE: Duration = Duration::from_millis(150);
+
+/// 一条经校验的目录报告，跨连接时须同时匹配有效用户和登录方式。
+struct ReportedDirectory {
+    uid: u32,
+    path: Vec<u8>,
+}
 
 /// 保存最近一次 Bash 目录和当前 SSH 代次的有界 OSC 解析状态。
 #[derive(Default)]
 pub(super) struct ShellDirectory {
-    directory: Option<Vec<u8>>,
+    directory: Option<ReportedDirectory>,
+    sudo: bool,
     prefix: Vec<u8>,
     matched: usize,
     payload: Vec<u8>,
@@ -24,57 +32,38 @@ pub(super) struct ShellDirectory {
 }
 
 impl ShellDirectory {
-    /// 生成 Linux 登录命令并重置分帧状态。sudo 使用原登录入口，目录数据不能跨提权边界。
+    /// 每次登录使用独立标记。只有标签目标、提权方式和远端有效用户都相同时才恢复目录。
     pub(super) fn login_command(&mut self, sudo: bool) -> String {
         self.matched = 0;
         self.payload.clear();
-        self.prefix.clear();
         self.input_started();
-        if sudo {
+        if self.sudo != sudo {
             self.directory = None;
-            return "sudo -i".into();
+            self.sudo = sudo;
         }
 
         let token = uuid::Uuid::new_v4().simple().to_string();
         self.prefix = format!("\x1b]{OSC_ID};{token};").into_bytes();
         let restore = self
             .directory
-            .as_deref()
+            .as_ref()
             .map(restore_directory_command)
             .unwrap_or_default();
-
-        // 继承的钩子仅作为缺省值，Bash 的登录配置仍能设置或删除 PROMPT_COMMAND。
-        // 取本次提示符的工作目录，并保留上一条命令的退出码以供提示符使用。
-        let prompt = format!(
-            r#"__kurumi_client_prompt_status=$?
-__kurumi_client_report_directory() {{
-    if [[ -z ${{__kurumi_client_prompt_initialized+x}} ]]; then
-        __kurumi_client_prompt_initialized=1
-        builtin export -n PROMPT_COMMAND 2>/dev/null || :
-        {restore}
-    fi
-    local encoded idle="${{TMOUT-}}"
-    if [[ -z $idle || ${{#idle}} -gt {MAX_TIMEOUT_DIGITS} || $idle == *[!0123456789]* ]]; then
-        idle=0
-    fi
-    encoded=$(builtin pwd -L 2>/dev/null | command base64 2>/dev/null) || encoded=
-    builtin printf '\033]{OSC_ID};{token};%s;%s\007' "$idle" "${{encoded//$'\n'/}}"
-    return "$1"
-}}
-__kurumi_client_report_directory "$__kurumi_client_prompt_status""#
-        );
-        let script = format!(
-            r#"case "${{SHELL##*/}}" in
-    bash)
-        if [ -z "${{PROMPT_COMMAND+x}}" ] && command -v base64 >/dev/null 2>&1; then
-            PROMPT_COMMAND={} exec "$SHELL" -il
-        fi
-        ;;
-esac
-exec "${{SHELL:-/bin/sh}}" -l"#,
-            sh_single_quote(&prompt),
-        );
-        format!("exec /bin/sh -c {}", sh_single_quote(&script))
+        // 仅向模板插入固定选项、随机标记、十进制数字和 base64 数据，绝不拼接原始路径。
+        let script = include_str!("bash_login.sh")
+            .replace("\r\n", "\n")
+            .replace("@SUDO@", if sudo { "1" } else { "0" })
+            .replace("@OSC_ID@", OSC_ID)
+            .replace("@TOKEN@", &token)
+            .replace("@MAX_DIGITS@", &MAX_DECIMAL_DIGITS.to_string())
+            .replace("@RESTORE@", &restore);
+        let script = sh_single_quote(&script);
+        if sudo {
+            // 目标账号内再创建登录脚本的描述符。认证只使用当前 PTY，不向 sudo 提供密码。
+            format!("if [ -x /usr/bin/getent ] && [ -x /usr/bin/id ]; then exec sudo -H -- /bin/sh -c {script}; else exec sudo -i; fi")
+        } else {
+            format!("exec /bin/sh -c {script}")
+        }
     }
 
     /// 从任意 SSH 数据分片中读取本代目录报告。保留原始数据供终端绘制。
@@ -132,24 +121,30 @@ exec "${{SHELL:-/bin/sh}}" -l"#,
 
     /// 保存完整报告中的目录，并在分帧期间没有输入时记录本代等待起点。
     fn finish_report(&mut self) {
-        let mut fields = self.payload.splitn(2, |&byte| byte == b';');
-        let timeout = fields.next().and_then(parse_idle_timeout);
-        self.directory = fields.next().and_then(decode_directory);
+        let mut fields = self.payload.splitn(3, |&byte| byte == b';');
+        let uid = fields.next().and_then(parse_decimal);
+        let timeout = fields.next().and_then(parse_decimal).filter(|&s| s != 0);
+        let path = fields.next().and_then(decode_directory);
+        self.directory = uid
+            .zip(path)
+            .map(|(uid, path)| ReportedDirectory { uid, path });
         self.idle_since_report = None;
         if self.directory.is_some() && self.report_started_without_input {
-            self.idle_since_report = timeout.map(|timeout| (Instant::now(), timeout));
+            self.idle_since_report =
+                timeout.map(|s| (Instant::now(), Duration::from_secs(u64::from(s))));
         }
     }
 }
 
 /// 将有效的绝对目录作为 base64 数据带到首次提示符，登录脚本已先运行。
-fn restore_directory_command(directory: &[u8]) -> String {
-    let encoded = STANDARD.encode(directory);
+fn restore_directory_command(directory: &ReportedDirectory) -> String {
+    let encoded = STANDARD.encode(&directory.path);
+    let uid = directory.uid;
     format!(
-        r#"local destination
-        if destination=$(builtin printf '%s' '{encoded}' | command base64 -d 2>/dev/null); then
-            builtin cd -- "$destination" 2>/dev/null || :
-        fi"#
+        r#"if [[ $EUID == {uid} ]] && __kurumi_dst=$(builtin printf '%s' '{encoded}' | __kurumi_base64 -d 2>/dev/null); then
+    builtin cd -- "$__kurumi_dst" 2>/dev/null || :
+fi
+unset __kurumi_dst"#
     )
 }
 
@@ -166,13 +161,12 @@ fn decode_directory(payload: &[u8]) -> Option<Vec<u8>> {
     Some(path)
 }
 
-/// 将 Bash 报告的十进制秒数转换为正值时限，忽略未设置、非法或溢出的值。
-fn parse_idle_timeout(payload: &[u8]) -> Option<Duration> {
-    if payload.len() > MAX_TIMEOUT_DIGITS || !payload.iter().all(u8::is_ascii_digit) {
+/// 只接受 Bash 报告的无符号十进制用户 ID 或超时秒数，忽略非法及溢出的值。
+fn parse_decimal(payload: &[u8]) -> Option<u32> {
+    if payload.len() > MAX_DECIMAL_DIGITS || !payload.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let seconds = std::str::from_utf8(payload).ok()?.parse::<u32>().ok()?;
-    (seconds != 0).then(|| Duration::from_secs(u64::from(seconds)))
+    std::str::from_utf8(payload).ok()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -187,6 +181,7 @@ mod tests {
     /// 生成携带指定时限字段的测试帧，覆盖合法值与非法远端数据。
     fn timed_report(directory: &ShellDirectory, timeout: &[u8], pwd_output: &[u8]) -> Vec<u8> {
         let mut frame = directory.prefix.clone();
+        frame.extend_from_slice(if directory.sudo { b"0;" } else { b"1000;" });
         frame.extend_from_slice(timeout);
         frame.push(b';');
         frame.extend(STANDARD.encode(pwd_output).bytes());
@@ -205,13 +200,13 @@ mod tests {
             directory.observe(&[byte]);
         }
         assert_eq!(
-            directory.directory.as_deref(),
+            directory.directory.as_ref().map(|d| d.path.as_slice()),
             Some("/workspace/空 格".as_bytes())
         );
 
         let frame = report(&directory, b"/\n");
         directory.observe(&frame);
-        assert_eq!(directory.directory.as_deref(), Some(b"/".as_slice()));
+        assert_eq!(directory.directory.as_ref().unwrap().path, b"/");
     }
 
     #[test]
@@ -227,11 +222,12 @@ mod tests {
         assert_ne!(directory.prefix, old_prefix);
         assert!(command.contains(&STANDARD.encode(path)));
         assert!(!command.contains(std::str::from_utf8(path).unwrap()));
-        assert!(command.contains(r#"builtin cd -- "$destination""#));
+        assert!(command.contains(r#"builtin cd -- "$__kurumi_dst""#));
+        assert!(command.contains("$EUID == 1000"));
 
-        let stale = [old_prefix.as_slice(), b"0;L3N0YWxlCg==\x07".as_slice()].concat();
+        let stale = [old_prefix.as_slice(), b"1000;0;L3N0YWxlCg==\x07".as_slice()].concat();
         directory.observe(&stale);
-        assert_eq!(directory.directory.as_deref(), Some(path.as_slice()));
+        assert_eq!(directory.directory.as_ref().unwrap().path, path);
     }
 
     #[test]
@@ -260,22 +256,46 @@ mod tests {
         assert!(directory.payload.is_empty());
         directory.observe(&valid);
         assert_eq!(
-            directory.directory.as_deref(),
+            directory.directory.as_ref().map(|d| d.path.as_slice()),
             Some(b"/previous".as_slice())
         );
     }
 
     #[test]
-    fn sudo_clears_unprivileged_directory_state() {
+    fn sudo_restores_only_its_own_directory_and_uses_interactive_authentication() {
         let mut directory = ShellDirectory::default();
         directory.login_command(false);
         let unprivileged = report(&directory, b"/previous\n");
         directory.observe(&unprivileged);
 
-        assert_eq!(directory.login_command(true), "sudo -i");
+        let command = directory.login_command(true);
+        assert!(!command.contains(&STANDARD.encode("/previous")));
+        assert!(command.contains("sudo -H -- /bin/sh"));
+        assert!(!command.contains("sudo -S"));
         directory.observe(&unprivileged);
         assert!(directory.directory.is_none());
-        assert!(directory.prefix.is_empty());
+        let frame = report(&directory, b"/opt/cgy2.0/service\n");
+        directory.observe(&frame);
+        let command = directory.login_command(true);
+        let path = STANDARD.encode("/opt/cgy2.0/service");
+        assert!(command.contains(&path));
+        assert!(command.contains("$EUID == 0"));
+        assert!(!directory.login_command(false).contains(&path));
+        assert!(directory.directory.is_none());
+    }
+
+    /// 无效身份不能用于恢复目录或自动判定空闲注销。
+    #[test]
+    fn rejects_invalid_report_identity() {
+        let mut directory = ShellDirectory::default();
+        directory.login_command(true);
+        for invalid in ["", "a", "4294967296", "0;1"] {
+            let mut frame = directory.prefix.clone();
+            frame.extend_from_slice(format!("{invalid};30;L3RtcAo=\x07").as_bytes());
+            directory.observe(&frame);
+            assert!(directory.directory.is_none());
+            assert!(directory.idle_since_report.is_none());
+        }
     }
 
     #[test]

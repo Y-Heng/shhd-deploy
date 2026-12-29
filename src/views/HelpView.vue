@@ -69,7 +69,9 @@ onMounted(async () => {
             <li><b>终端快捷键</b>：默认选中文本后用 <code>Ctrl+C</code> 复制，<code>Ctrl+V</code> 粘贴。没有选区时 <code>Ctrl+C</code> 发送中断。可在「设置 → SSH 终端」修改。</li>
             <li><b>lrzsz 文件传输</b>：输入 <code>rz</code> 回车，从最近文件夹、目录树或文件列表定位本地文件，支持多选上传。输入 <code>sz 文件名</code> 回车后选择保存位置。上传下载均可查看进度和取消。</li>
             <li>在「服务器 → 编辑」开启 <b>SSH 保活</b>，终端和跳板连接会定期检查链路，忽略本机空闲时限。网络断线后原标签后台自动恢复，只在状态栏显示。要结束保活，请关闭标签。</li>
-            <li>恢复期间可以查看和查找已有输出。为防止误执行，暂停键盘输入且不补发命令。主动执行 <code>exit</code>、认证失败、服务器指纹异常或连接配置变化时不会自动登录。普通 Linux Bash 开启保活后请新建会话；登录配置支持 PROMPT_COMMAND 缺省钩子且有 <code>base64</code>、并且未开启自动 sudo 时，重连会尝试回到原工作目录。若服务器以 <code>TMOUT</code> 注销会话，不会反复登录；识别为空闲退出后，切回该终端或点击终端即可唤醒，也可按 Enter。</li>
+            <li>恢复期间可以查看和查找已有输出。键盘输入会暂停，不会补发命令。主动执行 <code>exit</code>、认证失败、服务器指纹异常或连接配置变化时不会自动登录。</li>
+            <li><b>恢复工作目录</b>：开启保活后新建 Linux Bash 终端。普通登录和应用自动 sudo 都会尝试回到上次提示符所在的目录。识别到 <code>TMOUT</code> 空闲注销后，切回标签、点击终端或按 Enter 即可唤醒。</li>
+            <li>远端需有 <code>base64</code>、<code>/dev/fd</code> 和可修改的 <code>PROMPT_COMMAND</code>。自动 sudo 还需 <code>getent</code>、<code>id</code> 并允许 <code>sudo -H</code> 启动 <code>/bin/sh</code>。手动切换用户、登录脚本替换 Shell、目录不存在或无权进入时，可能回到登录目录。</li>
             <li>按 <code>Ctrl+Shift+P</code> 切换标签或新建连接，可组合搜索分组、主机、用户名和地址。按 <code>Ctrl+Shift+F</code> 查找当前终端内容，用 <code>Enter</code> 和 <code>Shift+Enter</code> 跳转，按 <code>Esc</code> 退出查找。上滚查看历史后，点「回到最新」继续跟随输出。</li>
             <li>运行长任务时，在快速切换面板选中开启保活的 Linux 主机，按 <code>Ctrl+Enter</code> <b>新建 tmux 终端</b>。需远端已安装 tmux，且未开启自动 sudo。网络恢复后可接回仍在运行的进程。关闭标签会留下远端会话，关闭前可点击状态栏的会话名复制接回命令。tmux 下请用 SFTP 传文件；普通 Bash 会话不保留进程，长任务请使用 tmux。</li>
             <li>点击终端右上角的「{}」打开<b>常用命令</b>。可按分组保存和搜索，选择「粘贴」修改参数或「执行」直接运行。命令随配置导入导出。</li>
