@@ -3,6 +3,7 @@
 mod config;
 mod crypto;
 mod deploy_backend;
+mod deploy_backup;
 mod deploy_frontend;
 mod docker;
 mod events;
@@ -77,8 +78,8 @@ async fn save_config(
     })?;
     logger::set_enabled(config.logging.enabled);
     logger::append_log("save_config 成功");
-    state.terminals.set_idle_timeout(config.ssh_idle_timeout_minutes);
     *current = config;
+    state.terminals.update_settings(&current);
     drop(current);
     // MCP 设置可能变化，重新应用
     state.mcp.apply(app).await;
@@ -136,8 +137,8 @@ async fn import_config(state: State<'_, AppState>, path: String) -> Result<AppCo
     let mut current = state.config.write().await;
     config::save(&imported).map_err(|error| error.to_string())?;
     logger::set_enabled(imported.logging.enabled);
-    state.terminals.set_idle_timeout(imported.ssh_idle_timeout_minutes);
     *current = imported.clone();
+    state.terminals.update_settings(&current);
     Ok(imported)
 }
 
@@ -176,8 +177,15 @@ async fn persist_detected_os(
     state: &State<'_, AppState>,
     server_id: &str,
     detected: &str,
+    probed_config: &AppConfig,
 ) -> Result<(), String> {
     let mut current = state.config.write().await;
+    // 编辑服务器与后台探测可能同时完成，不能把旧地址的探测结果写给新目标。
+    let Ok(probed) = probed_config.find_server(server_id) else { return Ok(()) };
+    let Ok(latest) = current.find_server(server_id) else { return Ok(()) };
+    if latest.host != probed.host || latest.port != probed.port || latest.jump_server_id != probed.jump_server_id {
+        return Ok(());
+    }
     let mut config = current.clone();
     let server = config
         .servers
@@ -217,7 +225,7 @@ async fn probe_server(
 
     if persist {
         if let Some(os) = &detected {
-            persist_detected_os(state, server_id, os).await?;
+            persist_detected_os(state, server_id, os, config).await?;
         }
     }
 
@@ -487,79 +495,104 @@ async fn cancel_task(state: State<'_, AppState>, task_id: String) -> Result<(), 
     Ok(())
 }
 
-/// 打开 SSH 终端会话
+/// 登记前端已订阅的逻辑会话；实际连接、重试与终止均由后台会话任务负责。
 #[tauri::command]
 async fn terminal_open(
     app: AppHandle,
     state: State<'_, AppState>,
     server_id: String,
+    session_id: String,
     cols: u32,
     rows: u32,
-) -> Result<String, String> {
-    let config = state.config.read().await.clone();
-    let already_detected = config
-        .find_server(&server_id)
-        .ok()
-        .and_then(|server| server.detected_os.clone())
-        .is_some();
-    let result = state
+    tmux: Option<bool>,
+) -> Result<(), String> {
+    state
         .terminals
-        .open(app.clone(), config, &server_id, cols, rows)
-        .await;
-    match &result {
-        Ok(session_id) => logger::append_log(&format!(
-            "terminal open 成功 [{}] session={}",
-            server_id, session_id
-        )),
-        Err(error) => logger::append_log(&format!(
-            "terminal open 失败 [{}]: {:#}",
-            server_id, error
-        )),
-    }
-    let session_id = result.map_err(|error| format!("{:#}", error))?;
-
-    // 已探测过则不再为写回系统类型另开一条 SSH（跳板场景尤其慢）
-    if already_detected { return Ok(session_id); }
-
-    let server_id_probe = server_id.clone();
-    tokio::spawn(async move {
-        let state: State<AppState> = app.state();
-        let config = state.config.read().await.clone();
-        if let Ok(conn) = ssh::connect(&config, &server_id_probe).await {
-            if let Ok((detected, _)) = ssh::probe_os(&conn).await {
-                if let Some(os) = detected {
-                    let _ = persist_detected_os(&state, &server_id_probe, &os).await;
-                }
-            }
-        }
-    });
-
-    Ok(session_id)
+        .open(
+            app,
+            state.config.clone(),
+            &server_id,
+            &session_id,
+            (cols, rows),
+            tmux.unwrap_or(false),
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))
 }
 
-/// 把用户输入写入指定终端会话
+/// 首次成功建连后补全缺失的系统类型；自动恢复不重复探测已知主机。
+fn probe_terminal_os(app: AppHandle, server_id: String, config: AppConfig) {
+    let Ok(server) = config.find_server(&server_id) else { return };
+    if server.detected_os.is_some() {
+        return;
+    }
+    tokio::spawn(async move {
+        let state: State<AppState> = app.state();
+        let probe = async {
+            let conn = ssh::connect_with_trust(&config, &server_id, true).await.ok()?;
+            ssh::probe_os(&conn).await.ok()?.0
+        };
+        if let Ok(Some(os)) = tokio::time::timeout(std::time::Duration::from_secs(25), probe).await {
+            let _ = persist_detected_os(&state, &server_id, &os, &config).await;
+        }
+    });
+}
+
+/// 为独立窗口或唤醒后的视图提供后台的最新会话状态。
+#[tauri::command]
+async fn terminal_status(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Option<terminal::TerminalStatus>, String> {
+    Ok(state.terminals.status(&session_id).await)
+}
+
+/// 立即唤醒正在退避的会话，或重新连接已停止的会话。
+#[tauri::command]
+async fn terminal_retry(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    state.terminals.retry(&session_id).await
+}
+
+/// 只将键盘输入交给产生该输入时的 SSH 连接，禁止跨连接重放。
 #[tauri::command]
 async fn terminal_write(
     state: State<'_, AppState>,
     session_id: String,
+    generation: u32,
     data: String,
 ) -> Result<(), String> {
-    state.terminals.write(&session_id, &data).await;
-    Ok(())
+    state.terminals.write(&session_id, generation, &data).await
 }
 
-/// 向指定终端会话写入原始字节数组（用于 ZMODEM / lrzsz 等二进制协议）
+/// 写入对应连接的二进制协议数据；旧传输的数据包不得进入新 shell。
 #[tauri::command]
 async fn terminal_write_raw(
     state: State<'_, AppState>,
     session_id: String,
+    generation: u32,
     data: Vec<u8>,
 ) -> Result<(), String> {
-    state.terminals.write_raw(&session_id, data).await
+    state.terminals.write_raw(&session_id, generation, data).await
 }
 
+/// ZMODEM 取消超时只中断原连接，保留逻辑会话及其恢复能力。
 #[tauri::command]
-async fn terminal_output_consumed(state: State<'_, AppState>, session_id: String, sequence: u32) -> Result<(), String> {
+async fn terminal_close_generation(
+    state: State<'_, AppState>,
+    session_id: String,
+    generation: u32,
+) -> Result<(), String> {
+    state.terminals.close_generation(&session_id, generation).await;
+    Ok(())
+}
+
+/// 通知后台已消耗指定序号的输出，解除该帧的流量限制。
+#[tauri::command]
+async fn terminal_output_consumed(
+    state: State<'_, AppState>,
+    session_id: String,
+    sequence: u32,
+) -> Result<(), String> {
     state.terminals.output_consumed(&session_id, sequence).await;
     Ok(())
 }
@@ -1076,6 +1109,9 @@ pub fn run() {
             start_docker_deploy,
             cancel_task,
             terminal_open,
+            terminal_status,
+            terminal_retry,
+            terminal_close_generation,
             terminal_write,
             terminal_write_raw,
             terminal_output_consumed,

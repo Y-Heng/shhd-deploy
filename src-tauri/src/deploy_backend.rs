@@ -3,6 +3,7 @@
 use crate::config::{
     AppConfig, AuthConfig, BackendGroup, BackendProject, CopyMode, OsType, ServerConfig,
 };
+use crate::deploy_backup::{self, BackupMode};
 use crate::events::TaskLogger;
 use crate::ssh::{self, SshConnection};
 use anyhow::{anyhow, bail, Context, Result};
@@ -44,6 +45,9 @@ pub struct BackendDeployRequest {
     /// 部署模式
     #[serde(default = "default_deploy_mode")]
     pub mode: DeployMode,
+    /// 实际执行线上替换时的备份范围，默认备份整个目录。
+    #[serde(default)]
+    pub(crate) backup_mode: BackupMode,
     /// 预览勾选确认后的精确文件列表（相对路径，按项目）。有则只打包这些文件。
     #[serde(default)]
     pub preview_paths: HashMap<String, Vec<String>>,
@@ -64,6 +68,12 @@ pub struct ReleaseRecord {
     pub server_ids: Vec<String>,
     pub created_at: String,
     pub status: String,
+    /// 回滚时使用的备份方式，旧记录按全量备份恢复。
+    #[serde(default)]
+    pub(crate) backup_mode: BackupMode,
+    /// 部分备份的独立目录标识，避免同名发布之间复用备份文件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_id: Option<String>,
     /// 已从该次发布回滚过的项目 id（部分回滚时累计，全部回完后原记录标为 rolled_back）
     #[serde(default)]
     pub rolled_back_project_ids: Vec<String>,
@@ -93,17 +103,18 @@ fn save_release(record: ReleaseRecord) {
     persist_releases(&records);
 }
 
-/// 已中转的发布执行替换成功后，把记录状态改为 success
-fn mark_release_success(group_id: &str, release_name: &str) -> bool {
+/// 用实际已替换的项目、服务器和备份信息更新中转记录，保留该记录原有的 ID。
+fn mark_release_success(release: &ReleaseRecord) -> bool {
     let mut records = load_releases();
     let mut found = false;
     for record in records.iter_mut() {
-        if record.group_id == group_id
-            && record.release_name == release_name
+        if record.group_id == release.group_id
+            && record.release_name == release.release_name
             && record.status == "staged"
         {
-            record.status = "success".into();
-            record.created_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            let id = record.id.clone();
+            *record = release.clone();
+            record.id = id;
             found = true;
             break;
         }
@@ -146,6 +157,8 @@ fn record_rollback(source: &ReleaseRecord, rolled_project_ids: &[String]) {
             server_ids: source.server_ids.clone(),
             created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             status: "rollback".into(),
+            backup_mode: source.backup_mode,
+            backup_id: None,
             rolled_back_project_ids: vec![],
         },
     );
@@ -280,9 +293,19 @@ fn project_staging_dir(os: OsType, group: &BackendGroup, release_name: &str, pro
     project_pack_dir(os, &remote_join(os, &group.staging_dir, release_name), project)
 }
 
-/// 替换前备份位置：负载组指定的备份目录下，按发布名和项目区分
-fn project_backup_dir(os: OsType, group: &BackendGroup, release_name: &str, project: &BackendProject) -> String {
-    project_pack_dir(os, &remote_join(os, &group.backup_dir, release_name), project)
+/// 按发布名和项目推导备份目录。部分备份的 `backup_id` 还用于区分同名发布。
+fn project_backup_dir(
+    os: OsType,
+    group: &BackendGroup,
+    release_name: &str,
+    project: &BackendProject,
+    backup_id: Option<&str>,
+) -> String {
+    let folder = match backup_id {
+        Some(id) => format!("{release_name}.rollback-{id}"),
+        None => release_name.to_string(),
+    };
+    project_pack_dir(os, &remote_join(os, &group.backup_dir, &folder), project)
 }
 
 /// 中转/备份根目录下该项目的解压位置
@@ -836,15 +859,14 @@ async fn upload_file_once(
 }
 
 async fn run_remote_script(conn: &SshConnection, script: &str, logger: &TaskLogger) -> Result<String> {
-    let command = match conn.server.os {
-        OsType::Windows => ssh::powershell_command(script),
-        OsType::Linux => conn.linux_command(script),
-    };
     let mut line_callback = |line: &str| {
         if line.trim().is_empty() || ssh::is_clixml_noise(line) { return; }
         logger.info(format!("  [{}] {}", conn.server.name, line));
     };
-    let output = ssh::exec(conn, &command, Some(&mut line_callback)).await?;
+    let output = match conn.server.os {
+        OsType::Windows => ssh::exec_powershell_script(conn, script, Some(&mut line_callback)).await?,
+        OsType::Linux => ssh::exec(conn, &conn.linux_command(script), Some(&mut line_callback)).await?,
+    };
     if !output.success() {
         bail!(
             "服务器 {} 执行脚本失败(退出码 {}): {}",
@@ -931,20 +953,47 @@ sh -ec {start} || {{ start_status=$?; [ "$status" -ne 0 ] || status=$start_statu
 exit "$status""#)
 }
 
-fn linux_replace_script(project: &BackendProject, staging_dir: &str, backup_dir: &str) -> String {
-    let live = ssh::sh_single_quote(&project.remote_app_dir);
-    let staging = ssh::sh_single_quote(staging_dir);
-    let backup = ssh::sh_single_quote(backup_dir);
-    let inner = format!(r#"if [ -d {live} ]; then
+/// 在 Linux 上停止项目、按选定范围备份 `backup_dir`、复制中转产物并重新启动项目。
+fn linux_replace_script(
+    project: &BackendProject,
+    staging_dir: &str,
+    backup_dir: &str,
+    backup_mode: BackupMode,
+) -> String {
+    let backup_script = match backup_mode {
+        BackupMode::Full => {
+            let live = ssh::sh_single_quote(&project.remote_app_dir);
+            let backup = ssh::sh_single_quote(backup_dir);
+            format!(r#"if [ -d {live} ]; then
   mkdir -p -- {backup} || exit 2
   cp -a -- {live}/. {backup}/ || exit 2
-fi
+fi"#)
+        }
+        BackupMode::Overwritten => deploy_backup::overwritten_backup_script(
+            OsType::Linux,
+            staging_dir,
+            project.remote_app_dir.trim_end_matches('/'),
+            backup_dir,
+        ),
+    };
+    let live = ssh::sh_single_quote(&project.remote_app_dir);
+    let staging = ssh::sh_single_quote(staging_dir);
+    let inner = format!(r#"{backup_script}
 mkdir -p -- {live} || exit 3
 cp -R -- {staging}/. {live}/ || exit 3"#);
     format!("test -d {staging} || {{ echo '暂存目录不存在'; exit 4; }}\n{}", linux_project_script(project, &inner))
 }
 
-fn linux_rollback_script(project: &BackendProject, backup_dir: &str) -> String {
+/// 按发布时的备份范围恢复 Linux 项目，并执行项目的停止和启动脚本。
+fn linux_rollback_script(project: &BackendProject, backup_dir: &str, backup_mode: BackupMode) -> String {
+    if backup_mode == BackupMode::Overwritten {
+        let script = deploy_backup::overwritten_restore_script(
+            OsType::Linux,
+            backup_dir,
+            project.remote_app_dir.trim_end_matches('/'),
+        );
+        return linux_project_script(project, &script);
+    }
     let live = ssh::sh_single_quote(&project.remote_app_dir);
     let backup = ssh::sh_single_quote(backup_dir);
     let inner = format!("mkdir -p -- {live} || exit 3\ncp -a -- {backup}/. {live}/ || exit 3");
@@ -957,14 +1006,19 @@ async fn deploy_to_server(
     group: &BackendGroup,
     project: &BackendProject,
     release_name: &str,
+    backup_mode: BackupMode,
+    backup_id: Option<&str>,
     logger: &TaskLogger,
 ) -> Result<()> {
     let os = conn.server.os;
     let staging_dir = project_staging_dir(os, group, release_name, project);
-    let backup_dir = project_backup_dir(os, group, release_name, project);
+    let backup_dir = project_backup_dir(os, group, release_name, project, backup_id);
+    if backup_mode == BackupMode::Overwritten {
+        logger.info(format!("[{}] {} 覆盖文件备份位置: {}", conn.server.name, project.name, backup_dir));
+    }
     if os == OsType::Linux {
         logger.info(format!("[{}] 部署 {}: 覆盖 {}", conn.server.name, project.name, project.remote_app_dir));
-        run_remote_script(conn, &linux_replace_script(project, &staging_dir, &backup_dir), logger).await?;
+        run_remote_script(conn, &linux_replace_script(project, &staging_dir, &backup_dir, backup_mode), logger).await?;
         return health_check(conn, project, logger).await;
     }
     let live_dir = project_live_dir(project);
@@ -974,29 +1028,42 @@ async fn deploy_to_server(
         conn.server.name, project.name, live_dir
     ));
 
+    let backup_script = match backup_mode {
+        BackupMode::Full => format!(
+        r#"
+if (Test-Path -LiteralPath $deployLive) {{
+  $deployBackup = {backup_dir}
+  robocopy $deployLive $deployBackup /E /R:2 /W:3 /NP /NFL /NDL | Out-Null
+  if ($LASTEXITCODE -ge 8) {{ Write-Output '备份失败'; $actionExit = 2 }}
+  else {{ Write-Output ('备份完成 -> ' + $deployBackup) }}
+}} else {{
+  Write-Output '目标目录不存在，跳过备份（首次部署）'
+}}"#,
+            backup_dir = deploy_backup::powershell_path(&backup_dir),
+        ),
+        BackupMode::Overwritten => {
+            let backup_script = deploy_backup::overwritten_backup_script(os, &staging_dir, &live_dir, &backup_dir);
+            format!("try {{\n{backup_script}\n}} catch {{ Write-Output $_; $actionExit = 2 }}")
+        }
+    };
     let inner = format!(
         r#"
 if ($actionExit -eq 0) {{
-  if (-not (Test-Path -LiteralPath '{staging_dir}')) {{ Write-Output '暂存目录不存在'; $actionExit = 4 }}
+  $deployStaging = {staging_dir}
+  $deployLive = {live_dir}
+  if (-not (Test-Path -LiteralPath $deployStaging)) {{ Write-Output '暂存目录不存在'; $actionExit = 4 }}
   else {{
-    if (Test-Path -LiteralPath '{live_dir}') {{
-      robocopy '{live_dir}' '{backup_dir}' /E /R:2 /W:3 /NP /NFL /NDL | Out-Null
-      if ($LASTEXITCODE -ge 8) {{ Write-Output '备份失败'; $actionExit = 2 }}
-      else {{ Write-Output ('备份完成 -> {backup_dir}') }}
-    }} else {{
-      Write-Output '目标目录不存在，跳过备份（首次部署）'
-    }}
+    {backup_script}
     if ($actionExit -eq 0) {{
-      robocopy '{staging_dir}' '{live_dir}' /E /R:5 /W:2 /NP /NFL /NDL | Out-Null
+      robocopy $deployStaging $deployLive /E /R:5 /W:2 /NP /NFL /NDL | Out-Null
       if ($LASTEXITCODE -ge 8) {{ Write-Output '替换失败'; $actionExit = 3 }}
       else {{ Write-Output '覆盖完成（未删除线上其它文件）' }}
     }}
   }}
 }}
 "#,
-        staging_dir = staging_dir.replace('\'', "''"),
-        live_dir = live_dir.replace('\'', "''"),
-        backup_dir = backup_dir.replace('\'', "''"),
+        staging_dir = deploy_backup::powershell_path(&staging_dir),
+        live_dir = deploy_backup::powershell_path(&live_dir),
     );
     let script = wrap_project_scripts(project, &inner);
     let (stop_script, _) = crate::service_scripts::resolve_scripts(project);
@@ -1264,6 +1331,7 @@ pub async fn run_backend_deploy(
             &servers,
             None,
             request.mode,
+            request.backup_mode,
             &logger,
             &cancel,
         )
@@ -1582,6 +1650,8 @@ if (Test-Path $uploadDir) {{ Remove-Item -LiteralPath $uploadDir -Recurse -Force
             server_ids: servers.iter().map(|server| server.id.clone()).collect(),
             created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             status: "staged".into(),
+            backup_mode: BackupMode::Full,
+            backup_id: None,
             rolled_back_project_ids: vec![],
         });
         logger.progress(100.0, "完成");
@@ -1601,6 +1671,7 @@ if (Test-Path $uploadDir) {{ Remove-Item -LiteralPath $uploadDir -Recurse -Force
         &servers,
         Some(first_conn),
         request.mode,
+        request.backup_mode,
         &logger,
         &cancel,
     )
@@ -1617,12 +1688,15 @@ async fn replace_phase(
     servers: &[ServerConfig],
     first_conn: Option<SshConnection>,
     mode: DeployMode,
+    backup_mode: BackupMode,
     logger: &TaskLogger,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let mut deployed_servers: Vec<String> = Vec::new();
     let total = servers.len().max(1);
     let mut first_conn = first_conn;
+    let backup_id = (backup_mode == BackupMode::Overwritten)
+        .then(|| uuid::Uuid::new_v4().simple().to_string());
 
     for (index, server) in servers.iter().enumerate() {
         check_cancel(cancel)?;
@@ -1642,6 +1716,8 @@ async fn replace_phase(
                 group,
                 project,
                 release_name,
+                backup_mode,
+                backup_id.as_deref(),
                 logger,
             )
             .await?;
@@ -1651,18 +1727,21 @@ async fn replace_phase(
     }
 
     // 记录发布历史：从中转替换时优先把原 staged 记录标记为成功
-    if mode != DeployMode::Replace || !mark_release_success(&group.id, release_name) {
-        save_release(ReleaseRecord {
-            id: uuid::Uuid::new_v4().to_string(),
-            release_name: release_name.to_string(),
-            group_id: group.id.clone(),
-            group_name: group.name.clone(),
-            project_ids: projects.iter().map(|project| project.id.clone()).collect(),
-            server_ids: deployed_servers,
-            created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-            status: "success".into(),
-            rolled_back_project_ids: vec![],
-        });
+    let release = ReleaseRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        release_name: release_name.to_string(),
+        group_id: group.id.clone(),
+        group_name: group.name.clone(),
+        project_ids: projects.iter().map(|project| project.id.clone()).collect(),
+        server_ids: deployed_servers,
+        created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        status: "success".into(),
+        backup_mode,
+        backup_id,
+        rolled_back_project_ids: vec![],
+    };
+    if mode != DeployMode::Replace || !mark_release_success(&release) {
+        save_release(release);
     }
 
     logger.progress(100.0, "完成");
@@ -1683,6 +1762,16 @@ pub async fn run_rollback(
         .find(|record| record.id == release_id)
         .with_context(|| "找不到该发布记录")?;
     if record.status != "success" { bail!("只有成功的发布才能回滚（当前状态: {}）", record.status); }
+    let backup_id = match record.backup_mode {
+        BackupMode::Full => None,
+        BackupMode::Overwritten => {
+            let id = record.backup_id.as_deref().context("发布记录缺少部分备份目录标识")?;
+            if uuid::Uuid::parse_str(id).is_err() {
+                bail!("发布记录中的部分备份目录标识无效");
+            }
+            Some(id)
+        }
+    };
     let group = config
         .backend_groups
         .iter()
@@ -1717,14 +1806,22 @@ pub async fn run_rollback(
         let conn = ssh::connect(&config, &server.id).await?;
         for project in &projects {
             check_cancel(&cancel)?;
-            let backup_dir = project_backup_dir(server.os, &group, &record.release_name, project);
+            let backup_dir = project_backup_dir(server.os, &group, &record.release_name, project, backup_id);
             logger.info(format!("[{}] 回滚 {}", server.name, project.name));
             if server.os == OsType::Linux {
-                run_remote_script(&conn, &linux_rollback_script(project, &backup_dir), &logger).await?;
+                run_remote_script(&conn, &linux_rollback_script(project, &backup_dir, record.backup_mode), &logger).await?;
                 health_check(&conn, project, &logger).await?;
                 continue;
             }
             let live_dir = project_live_dir(project);
+            if record.backup_mode == BackupMode::Overwritten {
+                let restore = deploy_backup::overwritten_restore_script(server.os, &backup_dir, &live_dir);
+                let inner = format!("if ($actionExit -eq 0) {{\ntry {{\n{restore}\n}} catch {{ Write-Output $_; $actionExit = 3 }}\n}}");
+                let script = wrap_project_scripts(project, &inner);
+                run_remote_script(&conn, &script, &logger).await?;
+                health_check(&conn, project, &logger).await?;
+                continue;
+            }
             let script = wrap_project_scripts(
                 project,
                 &format!(

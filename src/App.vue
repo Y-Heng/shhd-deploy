@@ -102,7 +102,7 @@ onUnmounted(() => bus.off(OPEN_SSH_EVENT, onOpenSsh));
         :is="activeComponent"
         :key="activeKey === 'terminal' ? 'last' : activeKey"
       />
-      <TerminalView v-show="isTerminalActive" class="terminal-host" />
+      <TerminalView v-show="isTerminalActive" :active="isTerminalActive" class="terminal-host" />
       <FrontendDeployView v-show="activeKey === 'frontend'" :active="activeKey === 'frontend'" class="keep-page" />
       <BackendDeployView v-show="activeKey === 'backend'" :active="activeKey === 'backend'" class="keep-page" />
     </el-main>

@@ -6,12 +6,14 @@ import type {
   TunnelStatusInfo,
   CopyMode,
   DeployMode,
+  BackupMode,
   ServerConfig,
   LocalDirEntry,
   LocalFileEntry,
   SftpEntry,
   ProjectPackPreview,
   SystemStats,
+  TerminalStatus,
 } from "./types";
 
 /** 前端调用 Rust 命令的封装，字段名与 Tauri 侧 camelCase 对齐 */
@@ -24,7 +26,7 @@ export const api = {
     invoke<void>("set_ssh_idle_timeout", { minutes }),
   setSshSudo: (enabled: boolean) => invoke<void>("set_ssh_sudo", { enabled }),
   setDesktopIcon: (path: string | null) => invoke<void>("set_desktop_icon", { path }),
-  hasCustomDesktopIcon: () => invoke<boolean>("has_custom_desktop_icon"),
+  getDesktopIconStatus: () => invoke<"default" | "custom" | "conflict" | boolean>("has_custom_desktop_icon"),
   getConfigPath: () => invoke<string>("get_config_path"),
   testServer: (serverId: string) => invoke<string>("test_server", { serverId }),
   /** 用未保存的表单草稿测连通 */
@@ -41,6 +43,8 @@ export const api = {
     releaseName: string;
     copyMode?: CopyMode | null;
     mode?: DeployMode;
+    /** 备份范围，full 为完整备份（默认），overwritten 仅备份本次覆盖文件。 */
+    backupMode?: BackupMode;
     previewPaths?: Record<string, string[]>;
     newerThan?: string | null;
   }) => invoke<string>("start_backend_deploy", { request }),
@@ -68,7 +72,12 @@ export const api = {
 
   startFrontendDeploy: (
     targetIds: string[],
-    options: { mode: DeployMode; backupSibling: boolean }
+    options: {
+      mode: DeployMode;
+      backupSibling: boolean;
+      /** 备份范围，full 为完整备份（默认），overwritten 仅备份本次覆盖文件。 */
+      backupMode?: BackupMode;
+    }
   ) => invoke<string>("start_frontend_deploy", { targetIds, options }),
   startDockerDeploy: (targetId: string) =>
     invoke<string>("start_docker_deploy", { targetId }),
@@ -77,15 +86,24 @@ export const api = {
   exportConfig: (path: string) => invoke<void>("export_config", { path }),
   importConfig: (path: string) => invoke<AppConfig>("import_config", { path }),
 
-  terminalOpen: (serverId: string, cols: number, rows: number) =>
-    invoke<string>("terminal_open", { serverId, cols, rows }),
-  terminalWrite: (sessionId: string, data: string) =>
-    invoke<void>("terminal_write", { sessionId, data }),
-  terminalWriteRaw: (sessionId: string, data: number[] | Uint8Array) =>
-    invoke<void>("terminal_write_raw", {
-      sessionId,
-      data: Array.from(data),
-    }),
+  /** 先按逻辑 ID 登记标签。仅用户明确选择时通过 tmux 启动可续接的 Linux 会话。 */
+  terminalOpen: (serverId: string, sessionId: string, cols: number, rows: number, tmux = false) =>
+    invoke<void>("terminal_open", { serverId, sessionId, cols, rows, tmux }),
+  /** 独立窗口挂载或系统恢复时查询后台状态。 */
+  terminalStatus: (sessionId: string) =>
+    invoke<TerminalStatus | null>("terminal_status", { sessionId }),
+  /** 手动重试或跳过自动重试前的等待，不创建第二条连接。 */
+  terminalRetry: (sessionId: string) => invoke<void>("terminal_retry", { sessionId }),
+  /** 将输入绑定到产生输入时的物理连接。 */
+  terminalWrite: (sessionId: string, generation: number, data: string) =>
+    invoke<void>("terminal_write", { sessionId, generation, data }),
+  /** 写入 ZMODEM 数据；旧传输在重连后会被拒绝。 */
+  terminalWriteRaw: (sessionId: string, generation: number, data: number[] | Uint8Array) =>
+    invoke<void>("terminal_write_raw", { sessionId, generation, data: Array.from(data) }),
+  /** 仅中断指定的传输所使用的连接，不关闭标签。 */
+  terminalCloseGeneration: (sessionId: string, generation: number) =>
+    invoke<void>("terminal_close_generation", { sessionId, generation }),
+  /** 确认一帧输出已处理，允许后端继续发下一帧。 */
   terminalOutputConsumed: (sessionId: string, sequence: number) =>
     invoke<void>("terminal_output_consumed", { sessionId, sequence }),
   zmodemOpenUpload: (path: string) => invoke<{ rid: number; size: number }>("zmodem_open_upload", { path }),

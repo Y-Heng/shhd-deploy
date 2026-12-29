@@ -3,7 +3,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::time::Duration;
 
 /// 服务器操作系统类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,78 +28,12 @@ pub enum AuthConfig {
     },
 }
 
-/// 单台服务器的 SSH 保活设置（默认关闭，仅需要长时间挂机时开启）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 单台服务器的 SSH 保活设置，默认关闭。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ServerKeepalive {
-    /// 总开关：关闭时不做任何保活
+    /// 是否启用 SSH 保活。
     pub enabled: bool,
-    /// 发送 SSH 协议心跳（keepalive@openssh.com）
-    pub ssh_protocol: bool,
-    /// SSH 协议心跳间隔（秒）
-    pub ssh_interval_seconds: u32,
-    /// 连续多少次心跳无响应判定断线
-    pub ssh_max_misses: u32,
-    /// 开启操作系统 TCP 层保活（SO_KEEPALIVE）
-    pub tcp_enabled: bool,
-    /// TCP 保活空闲多久后开始探测（秒）
-    pub tcp_idle_seconds: u32,
-    /// 空闲时定时发送活跃命令
-    pub command_enabled: bool,
-    /// 活跃命令间隔（秒）
-    pub command_interval_seconds: u32,
-    /// 活跃命令内容（发送时会自动补一个回车）
-    pub command: String,
-}
-
-impl Default for ServerKeepalive {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            ssh_protocol: true,
-            ssh_interval_seconds: 30,
-            ssh_max_misses: 3,
-            tcp_enabled: true,
-            tcp_idle_seconds: 60,
-            command_enabled: false,
-            command_interval_seconds: 60,
-            command: String::new(),
-        }
-    }
-}
-
-impl ServerKeepalive {
-    /// SSH 协议心跳配置 (间隔, 最大无响应次数)；未启用返回 None
-    pub fn ssh_heartbeat(&self) -> Option<(Duration, usize)> {
-        if !self.enabled || !self.ssh_protocol {
-            return None;
-        }
-        Some((
-            Duration::from_secs(u64::from(self.ssh_interval_seconds.max(1))),
-            self.ssh_max_misses as usize,
-        ))
-    }
-
-    /// TCP 层保活的空闲时长；未启用返回 None
-    pub fn tcp_idle(&self) -> Option<Duration> {
-        if !self.enabled || !self.tcp_enabled {
-            return None;
-        }
-        Some(Duration::from_secs(u64::from(self.tcp_idle_seconds.max(1))))
-    }
-
-    /// 空闲活跃命令 (间隔, 待发送字节)；未启用返回 None。命令末尾自动补回车。
-    pub fn active_command(&self) -> Option<(Duration, Vec<u8>)> {
-        if !self.enabled || !self.command_enabled {
-            return None;
-        }
-        let mut bytes = self.command.as_bytes().to_vec();
-        bytes.push(b'\r');
-        Some((
-            Duration::from_secs(u64::from(self.command_interval_seconds.max(1))),
-            bytes,
-        ))
-    }
 }
 
 /// 服务器配置
@@ -593,6 +526,19 @@ pub fn from_disk_json(content: &str) -> Result<(AppConfig, bool)> {
     let content = content.trim_start_matches('\u{feff}');
     let mut value: serde_json::Value =
         serde_json::from_str(content).with_context(|| "配置文件格式错误")?;
+    // 仅在服务器未显式设置开关时继承旧全局值；非法类型仍由反序列化报错。
+    if let Some(enabled) = value.get("sshKeepaliveWhenIdle").and_then(serde_json::Value::as_bool) {
+        if let Some(servers) = value.get_mut("servers").and_then(serde_json::Value::as_array_mut) {
+            for server in servers {
+                if let Some(server) = server.as_object_mut() {
+                    let keepalive = server.entry("keepalive").or_insert_with(|| serde_json::json!({}));
+                    if let Some(keepalive) = keepalive.as_object_mut() {
+                        keepalive.entry("enabled").or_insert(serde_json::Value::Bool(enabled));
+                    }
+                }
+            }
+        }
+    }
     let plaintext_found = std::cell::Cell::new(false);
     transform_secrets(&mut value, &|secret| {
         if crate::crypto::is_encrypted(secret) {
@@ -932,44 +878,67 @@ fn default_template() -> AppConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{ServerKeepalive, TunnelConfig};
+    use super::{from_disk_json, to_disk_json, ServerKeepalive, TunnelConfig};
     use std::net::{Ipv4Addr, SocketAddr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::{timeout, Duration};
 
+    /// 构造不含真实凭据的服务器配置，用于验证历史配置迁移。
+    fn test_server() -> serde_json::Value {
+        serde_json::json!({
+            "id": "test", "name": "test", "os": "linux", "host": "example",
+            "port": 22, "username": "user", "auth": {"method": "password", "password": ""}
+        })
+    }
+
     #[test]
-    fn server_keepalive_defaults_off_and_derives_plans() {
-        let off = ServerKeepalive::default();
-        assert_eq!(off.ssh_heartbeat(), None);
-        assert_eq!(off.tcp_idle(), None);
-        assert_eq!(off.active_command(), None);
+    fn keepalive_defaults_to_disabled() {
+        assert!(!ServerKeepalive::default().enabled);
+        let (config, rewrite) = from_disk_json(&serde_json::json!({"servers": [test_server()]}).to_string()).unwrap();
+        assert!(!config.servers[0].keepalive.enabled);
+        assert!(!rewrite);
+    }
 
-        let on = ServerKeepalive {
-            enabled: true,
-            ..ServerKeepalive::default()
-        };
-        assert_eq!(on.ssh_heartbeat(), Some((Duration::from_secs(30), 3)));
-        assert_eq!(on.tcp_idle(), Some(Duration::from_secs(60)));
-        assert_eq!(on.active_command(), None, "活跃命令需单独开启");
+    #[test]
+    fn legacy_global_is_inherited_only_without_explicit_enabled() {
+        let mut missing_enabled = test_server();
+        missing_enabled["keepalive"] = serde_json::json!({"commandEnabled": true, "command": "dangerous"});
+        let mut explicit_false = test_server();
+        explicit_false["keepalive"] = serde_json::json!({"enabled": false});
+        let mut explicit_true = test_server();
+        explicit_true["keepalive"] = serde_json::json!({"enabled": true});
+        let input = serde_json::json!({"sshKeepaliveWhenIdle": true, "servers": [test_server(), missing_enabled, explicit_false, explicit_true]});
+        let (config, _) = from_disk_json(&input.to_string()).unwrap();
+        assert_eq!(config.servers.iter().map(|s| s.keepalive.enabled).collect::<Vec<_>>(), vec![true, true, false, true]);
+        let input = serde_json::json!({"sshKeepaliveWhenIdle": false, "servers": [test_server()]});
+        assert!(!from_disk_json(&input.to_string()).unwrap().0.servers[0].keepalive.enabled);
+    }
 
-        let with_cmd = ServerKeepalive {
-            command_enabled: true,
-            command: "echo keepalive".into(),
-            command_interval_seconds: 0,
-            ..on.clone()
-        };
-        assert_eq!(
-            with_cmd.active_command(),
-            Some((Duration::from_secs(1), b"echo keepalive\r".to_vec())),
-            "间隔为 0 时兜底为 1 秒，命令末尾自动补回车"
-        );
+    #[test]
+    fn legacy_fields_are_discarded_on_export_and_import() {
+        let mut server = test_server();
+        server["keepalive"] = serde_json::json!({
+            "enabled": true, "sshProtocol": false, "tcpEnabled": false,
+            "commandEnabled": true, "command": "dangerous", "commandIntervalSeconds": 1
+        });
+        let input = serde_json::json!({"servers": [server], "sshIdleTimeoutMinutes": 17});
+        let (config, _) = from_disk_json(&input.to_string()).unwrap();
+        let exported = to_disk_json(&config).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(value["servers"][0]["keepalive"], serde_json::json!({"enabled": true}));
+        assert!(value.get("sshKeepaliveWhenIdle").is_none());
+        assert_eq!(value["sshIdleTimeoutMinutes"], 17);
+        let (imported, _) = from_disk_json(&exported).unwrap();
+        assert!(imported.servers[0].keepalive.enabled);
+        assert_eq!(imported.ssh_idle_timeout_minutes, 17);
+    }
 
-        let ssh_off = ServerKeepalive {
-            ssh_protocol: false,
-            ..on
-        };
-        assert_eq!(ssh_off.ssh_heartbeat(), None);
+    #[test]
+    fn malformed_keepalive_still_reports_an_error() {
+        let mut server = test_server();
+        server["keepalive"] = serde_json::json!({"enabled": "true"});
+        assert!(from_disk_json(&serde_json::json!({"sshKeepaliveWhenIdle": true, "servers": [server]}).to_string()).is_err());
     }
 
     #[tokio::test]

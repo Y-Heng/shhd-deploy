@@ -10,9 +10,9 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { ElMessage } from 'element-plus'
-import { ArrowDown, Check, CopyDocument, Refresh, Warning } from '@element-plus/icons-vue'
+import { Refresh, Warning } from '@element-plus/icons-vue'
 import { api } from '../api'
-import type { DiskMount, NetworkInterface, ProcessInfo, SystemStats } from '../types'
+import type { SystemStats } from '../types'
 
 const props = defineProps<{
   serverId: string
@@ -30,6 +30,8 @@ const MAX_HISTORY = 40
 
 let unlistenStats: UnlistenFn | null = null
 let unlistenError: UnlistenFn | null = null
+let disposed = false
+let refreshId = 0
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0 || isNaN(bytes)) return '0 B'
@@ -112,24 +114,32 @@ const networkChartPoints = computed(() => {
   }
 })
 
-function copyIp() {
+/** 复制当前主机地址，剪贴板被拒绝时保留可选中的文本。 */
+async function copyIp() {
   if (!props.serverHost) return
-  navigator.clipboard.writeText(props.serverHost)
-  ElMessage.success('已复制 IP')
+  try {
+    await navigator.clipboard.writeText(props.serverHost)
+    ElMessage.success('已复制主机地址')
+  } catch {
+    ElMessage.warning('无法访问剪贴板，请手动选择地址复制')
+  }
 }
 
+/** 只消费当前服务器最新一次手动刷新的结果，防止切换标签后覆盖新主机。 */
 async function refreshOnce() {
-  if (!props.serverId) return
+  if (!props.serverId || !props.active) return
+  const id = ++refreshId
   loading.value = true
   errorMsg.value = ''
   try {
     const s = await api.getSystemStats(props.serverId)
+    if (disposed || id !== refreshId) return
     stats.value = s
-    pushHistory(s.rxSpeedBytes, s.txSpeedBytes)
-  } catch (e: any) {
-    errorMsg.value = String(e)
+    pushHistory(currentNetwork.value.rxSpeed, currentNetwork.value.txSpeed)
+  } catch (e) {
+    if (id === refreshId) errorMsg.value = String(e)
   } finally {
-    loading.value = false
+    if (id === refreshId) loading.value = false
   }
 }
 
@@ -140,77 +150,55 @@ function pushHistory(rx: number, tx: number) {
   }
 }
 
-async function startMonitor() {
-  if (!props.serverId) return
-  try {
-    await api.startSystemMonitor(props.serverId, 2)
-  } catch (e) {
-    console.error('Failed to start system monitor:', e)
-  }
+const listening = ref(false)
+const monitoredId = computed(() => listening.value && props.active ? props.serverId : '')
+let monitoring = Promise.resolve()
+
+/** 依次停旧主机、开新主机，避免标签切换或断线时留下后台轮询。首次采样由后台立即推送。 */
+function changeMonitor(next: string, previous: string) {
+  refreshId++
+  loading.value = false
+  monitoring = monitoring.then(async () => {
+    if (previous) await api.stopSystemMonitor(previous)
+    if (next && !disposed && next === monitoredId.value) await api.startSystemMonitor(next, 2)
+  }).catch(error => {
+    if (!disposed && next === monitoredId.value) errorMsg.value = String(error)
+  })
 }
-
-async function stopMonitor() {
-  if (!props.serverId) return
-  try {
-    await api.stopSystemMonitor(props.serverId)
-  } catch (e) {
-    console.error('Failed to stop system monitor:', e)
-  }
-}
-
-watch(
-  () => props.serverId,
-  async (newId, oldId) => {
-    if (oldId && oldId !== newId) {
-      await stopMonitor()
-    }
-    stats.value = null
-    networkHistory.value = []
-    errorMsg.value = ''
-    if (newId && props.active) {
-      refreshOnce()
-      startMonitor()
-    }
-  }
-)
-
-watch(
-  () => props.active,
-  (isActive) => {
-    if (isActive) {
-      if (!stats.value) refreshOnce()
-      startMonitor()
-    } else {
-      stopMonitor()
-    }
-  }
-)
+watch(monitoredId, changeMonitor)
+watch(() => props.serverId, () => {
+  stats.value = null
+  networkHistory.value = []
+  selectedNetwork.value = 'all'
+  errorMsg.value = ''
+})
+watch(selectedNetwork, () => { networkHistory.value = [] })
 
 onMounted(async () => {
   unlistenStats = await listen<SystemStats>('sysinfo-stats', (event) => {
-    if (event.payload.serverId === props.serverId) {
+    if (event.payload.serverId === monitoredId.value) {
       stats.value = event.payload
-      pushHistory(event.payload.rxSpeedBytes, event.payload.txSpeedBytes)
+      pushHistory(currentNetwork.value.rxSpeed, currentNetwork.value.txSpeed)
       errorMsg.value = ''
     }
   })
+  if (disposed) return unlistenStats()
 
   unlistenError = await listen<{ serverId: string; error: string }>('sysinfo-error', (event) => {
-    if (event.payload.serverId === props.serverId) {
+    if (event.payload.serverId === monitoredId.value) {
       errorMsg.value = event.payload.error
     }
   })
 
-  if (props.active && props.serverId) {
-    refreshOnce()
-    startMonitor()
-  }
+  if (disposed) return unlistenError()
+  listening.value = true
 })
 
-onUnmounted(async () => {
+onUnmounted(() => {
+  disposed = true
   if (unlistenStats) unlistenStats()
   if (unlistenError) unlistenError()
-  await stopMonitor()
+  changeMonitor('', monitoredId.value)
 })
 </script>
 
@@ -219,11 +207,11 @@ onUnmounted(async () => {
     <!-- 顶部状态栏 -->
     <div class="sysinfo-header">
       <div class="sysinfo-sync">
-        <span class="sync-dot" :class="{ live: !errorMsg && stats }" />
-        <span class="sync-title">同步状态</span>
+        <span class="sync-dot" :class="{ live: active && !errorMsg && stats }" />
+        <span class="sync-title">{{ !active ? '同步已暂停' : errorMsg ? '同步失败' : stats ? '实时监控' : '正在获取系统信息' }}</span>
       </div>
       <div class="sysinfo-actions">
-        <button type="button" class="icon-action-btn" title="手动刷新" :disabled="loading" @click="refreshOnce">
+        <button type="button" class="term-tool icon-only" title="手动刷新" aria-label="手动刷新" :disabled="!active || loading" @click="refreshOnce">
           <el-icon :class="{ 'is-loading': loading }"><Refresh /></el-icon>
         </button>
       </div>
@@ -231,9 +219,9 @@ onUnmounted(async () => {
 
     <!-- IP 与基础信息 -->
     <div class="sysinfo-ip-bar">
-      <span class="ip-label">IP</span>
-      <span class="ip-val">{{ serverHost || '127.0.0.1' }}</span>
-      <button type="button" class="copy-link-btn" title="复制 IP" @click="copyIp">
+      <span class="ip-label">主机</span>
+      <span class="ip-val" :title="serverHost">{{ serverHost }}</span>
+      <button type="button" class="copy-link-btn" title="复制主机地址" @click="copyIp">
         复制
       </button>
     </div>
@@ -308,20 +296,20 @@ onUnmounted(async () => {
       <!-- 进程排行表格 -->
       <div class="proc-section">
         <div class="proc-table-header">
-          <div
+          <button type="button" :aria-pressed="processSort === 'mem'"
             class="proc-col mem-col"
             :class="{ active: processSort === 'mem' }"
             @click="processSort = 'mem'"
           >
             内存
-          </div>
-          <div
+          </button>
+          <button type="button" :aria-pressed="processSort === 'cpu'"
             class="proc-col cpu-col"
             :class="{ active: processSort === 'cpu' }"
             @click="processSort = 'cpu'"
           >
             CPU
-          </div>
+          </button>
           <div class="proc-col cmd-col">命令</div>
         </div>
 
@@ -358,7 +346,7 @@ onUnmounted(async () => {
             </span>
           </div>
           <div class="net-select-wrap">
-            <select v-model="selectedNetwork" class="net-select">
+            <select v-model="selectedNetwork" class="net-select" aria-label="网络接口">
               <option value="all">全部网卡</option>
               <option v-for="net in stats?.networks" :key="net.name" :value="net.name">
                 {{ net.name }}
@@ -372,14 +360,14 @@ onUnmounted(async () => {
           <div class="chart-max-label">{{ formatSpeed(networkChartPoints.maxSpeed) }}</div>
           <svg class="net-svg-chart" viewBox="0 0 280 55" preserveAspectRatio="none">
             <!-- 网格线 -->
-            <line x1="0" y1="18" x2="280" y2="18" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3,3" />
-            <line x1="0" y1="36" x2="280" y2="36" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3,3" />
+            <line x1="0" y1="18" x2="280" y2="18" stroke="var(--app-border)" stroke-dasharray="3,3" />
+            <line x1="0" y1="36" x2="280" y2="36" stroke="var(--app-border)" stroke-dasharray="3,3" />
 
             <!-- 上传 TX 折线 (橙红) -->
             <polyline
               v-if="networkChartPoints.txPoints"
               fill="none"
-              stroke="#f56c6c"
+              stroke="var(--app-danger)"
               stroke-width="1.5"
               stroke-linecap="round"
               stroke-linejoin="round"
@@ -389,7 +377,7 @@ onUnmounted(async () => {
             <polyline
               v-if="networkChartPoints.rxPoints"
               fill="none"
-              stroke="#67c23a"
+              stroke="var(--app-accent)"
               stroke-width="1.5"
               stroke-linecap="round"
               stroke-linejoin="round"
@@ -469,29 +457,11 @@ onUnmounted(async () => {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #717c91;
+  background: var(--app-muted);
 }
 
 .sync-dot.live {
-  background: #3dd68c;
-  box-shadow: 0 0 6px rgba(61, 214, 140, 0.7);
-}
-
-.icon-action-btn {
-  background: transparent;
-  border: none;
-  color: var(--app-muted, #8b9bb4);
-  cursor: pointer;
-  padding: 4px;
-  border-radius: 4px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.icon-action-btn:hover {
-  color: #fff;
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--app-accent);
 }
 
 .sysinfo-ip-bar {
@@ -500,28 +470,35 @@ onUnmounted(async () => {
   gap: 8px;
   padding: 6px 12px;
   border-bottom: 1px solid var(--app-border, #2d3446);
-  background: rgba(0, 0, 0, 0.15);
+  background: var(--app-panel-2);
   flex-shrink: 0;
 }
 
 .ip-label {
+  flex-shrink: 0;
   color: var(--app-muted, #8b9bb4);
   font-weight: 600;
 }
 
 .ip-val {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
   font-family: monospace;
   font-weight: 500;
-  color: #e2e8f0;
+  color: var(--app-text);
 }
 
 .copy-link-btn {
+  flex-shrink: 0;
   margin-left: auto;
   border: none;
   background: transparent;
-  color: #409eff;
+  color: var(--app-accent);
   cursor: pointer;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .copy-link-btn:hover {
@@ -533,10 +510,10 @@ onUnmounted(async () => {
   align-items: center;
   gap: 6px;
   padding: 6px 12px;
-  background: rgba(245, 108, 108, 0.15);
-  color: #f56c6c;
-  font-size: 11px;
-  border-bottom: 1px solid rgba(245, 108, 108, 0.25);
+  background: var(--el-color-danger-light-9);
+  color: var(--app-danger);
+  font-size: 12px;
+  border-bottom: 1px solid var(--el-color-danger-light-7);
   flex-shrink: 0;
 }
 
@@ -548,6 +525,7 @@ onUnmounted(async () => {
   flex-direction: column;
   gap: 12px;
 }
+.sysinfo-scroll-body > * { flex-shrink: 0; }
 
 /* 运行时间与负载 */
 .info-section {
@@ -572,7 +550,7 @@ onUnmounted(async () => {
 .info-val {
   font-family: monospace;
   font-weight: 600;
-  color: #f1f5f9;
+  color: var(--app-text);
 }
 
 /* CPU / 内存 / 交换卡片 */
@@ -599,7 +577,7 @@ onUnmounted(async () => {
   flex: 1;
   position: relative;
   height: 20px;
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--app-panel-2);
   border: 1px solid var(--app-border, #2d3446);
   border-radius: 4px;
   overflow: hidden;
@@ -608,36 +586,37 @@ onUnmounted(async () => {
 }
 
 .metric-fill {
+  box-sizing: border-box;
   height: 100%;
   display: flex;
   align-items: center;
-  padding-left: 6px;
   transition: width 0.3s ease;
 }
 
 .cpu-fill {
-  background: linear-gradient(90deg, #3dd68c, #67c23a);
+  background: var(--el-color-primary-light-8);
 }
 
 .mem-fill {
-  background: linear-gradient(90deg, #e6a23c, #f59e0b);
+  background: var(--el-color-warning-light-8);
 }
 
 .swap-fill {
-  background: linear-gradient(90deg, #e6a23c, #d97706);
+  background: var(--el-color-warning-light-8);
 }
 
 .metric-inner-text {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
-  color: #111827;
+  padding-left: 6px;
+  color: var(--app-text);
   white-space: nowrap;
 }
 
 .metric-outer-text {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
-  color: #94a3b8;
+  color: var(--app-muted);
   padding-left: 6px;
   white-space: nowrap;
 }
@@ -645,10 +624,9 @@ onUnmounted(async () => {
 .metric-right-label {
   position: absolute;
   right: 6px;
-  font-size: 10px;
+  font-size: 11px;
   font-family: monospace;
-  color: #cbd5e1;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+  color: var(--app-text);
 }
 
 /* 进程排行 */
@@ -656,18 +634,22 @@ onUnmounted(async () => {
   border: 1px solid var(--app-border, #2d3446);
   border-radius: 4px;
   overflow: hidden;
-  background: rgba(0, 0, 0, 0.12);
+  background: var(--app-panel);
 }
 
 .proc-table-header {
   display: flex;
-  background: #252b3b;
+  background: var(--app-panel-2);
   border-bottom: 1px solid var(--app-border, #2d3446);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 
 .proc-col {
+  box-sizing: border-box;
+  border: 0;
+  background: transparent;
+  font: inherit;
   padding: 4px 6px;
   cursor: pointer;
   display: flex;
@@ -675,9 +657,13 @@ onUnmounted(async () => {
   color: var(--app-muted, #8b9bb4);
 }
 
+button.proc-col:hover, .proc-col.active {
+  color: var(--app-accent);
+  background: var(--app-accent-dim);
+}
+
 .proc-col.active {
-  color: #fff;
-  background: #2065d8;
+  box-shadow: inset 0 -2px var(--app-accent);
 }
 
 .mem-col {
@@ -705,21 +691,22 @@ onUnmounted(async () => {
   padding: 12px;
   text-align: center;
   color: var(--app-muted, #8b9bb4);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .proc-row {
   display: flex;
   align-items: center;
-  font-size: 11px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  font-size: 12px;
+  border-bottom: 1px solid var(--app-border);
 }
 
 .proc-row:hover {
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--app-panel-2);
 }
 
 .proc-cell {
+  box-sizing: border-box;
   padding: 3px 6px;
   white-space: nowrap;
   overflow: hidden;
@@ -729,22 +716,22 @@ onUnmounted(async () => {
 
 .mem-cell {
   width: 60px;
-  color: #94a3b8;
+  color: var(--app-muted);
 }
 
 .cpu-cell {
   width: 50px;
-  color: #67c23a;
+  color: var(--app-accent);
 }
 
 .cpu-badge.high {
-  color: #f56c6c;
+  color: var(--app-danger);
   font-weight: 700;
 }
 
 .cmd-cell {
   flex: 1;
-  color: #e2e8f0;
+  color: var(--app-text);
 }
 
 /* 网络区域 */
@@ -752,7 +739,7 @@ onUnmounted(async () => {
   border: 1px solid var(--app-border, #2d3446);
   border-radius: 4px;
   padding: 8px;
-  background: rgba(0, 0, 0, 0.12);
+  background: var(--app-panel);
 }
 
 .net-header {
@@ -767,34 +754,34 @@ onUnmounted(async () => {
   align-items: center;
   gap: 8px;
   font-family: monospace;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 
 .rate-up {
-  color: #f56c6c;
+  color: var(--app-danger);
 }
 
 .rate-down {
-  color: #67c23a;
+  color: var(--app-accent);
 }
 
 .net-select {
-  background: #252b3b;
+  background: var(--app-panel-2);
   border: 1px solid var(--app-border, #2d3446);
   color: var(--app-text, #cbd5e1);
-  font-size: 11px;
+  font-size: 12px;
   padding: 2px 4px;
   border-radius: 3px;
-  outline: none;
+  outline-color: var(--app-accent);
 }
 
 .net-chart-container {
   position: relative;
   height: 55px;
   width: 100%;
-  background: rgba(0, 0, 0, 0.25);
-  border: 1px solid rgba(255, 255, 255, 0.05);
+  background: var(--app-panel-2);
+  border: 1px solid var(--app-border);
   border-radius: 3px;
 }
 
@@ -802,8 +789,8 @@ onUnmounted(async () => {
   position: absolute;
   top: 2px;
   left: 4px;
-  font-size: 9px;
-  color: #64748b;
+  font-size: 11px;
+  color: var(--app-muted);
   font-family: monospace;
 }
 
@@ -817,16 +804,16 @@ onUnmounted(async () => {
   border: 1px solid var(--app-border, #2d3446);
   border-radius: 4px;
   overflow: hidden;
-  background: rgba(0, 0, 0, 0.12);
+  background: var(--app-panel);
 }
 
 .disk-table-header {
   display: flex;
   justify-content: space-between;
-  background: #252b3b;
+  background: var(--app-panel-2);
   border-bottom: 1px solid var(--app-border, #2d3446);
   padding: 4px 8px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--app-muted, #8b9bb4);
 }
@@ -840,7 +827,7 @@ onUnmounted(async () => {
   padding: 12px;
   text-align: center;
   color: var(--app-muted, #8b9bb4);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .disk-row {
@@ -849,8 +836,8 @@ onUnmounted(async () => {
   justify-content: space-between;
   align-items: center;
   padding: 5px 8px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
-  font-size: 11px;
+  border-bottom: 1px solid var(--app-border);
+  font-size: 12px;
 }
 
 .disk-cell {
@@ -860,7 +847,7 @@ onUnmounted(async () => {
 
 .path-cell {
   font-family: monospace;
-  color: #f1f5f9;
+  color: var(--app-text);
   max-width: 130px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -869,21 +856,21 @@ onUnmounted(async () => {
 
 .size-cell {
   font-family: monospace;
-  color: #94a3b8;
+  color: var(--app-muted);
 }
 
 .avail-text {
-  color: #3dd68c;
+  color: var(--app-accent);
   font-weight: 600;
 }
 
 .sep {
   margin: 0 2px;
-  color: #64748b;
+  color: var(--app-muted);
 }
 
 .total-text {
-  color: #cbd5e1;
+  color: var(--app-text);
 }
 
 .disk-percent-bg {
@@ -891,16 +878,16 @@ onUnmounted(async () => {
   top: 0;
   left: 0;
   bottom: 0;
-  background: rgba(61, 214, 140, 0.1);
+  background: var(--app-accent-dim);
   pointer-events: none;
   transition: width 0.3s ease;
 }
 
 .disk-percent-bg.warn {
-  background: rgba(230, 162, 60, 0.15);
+  background: var(--el-color-warning-light-9);
 }
 
 .disk-percent-bg.danger {
-  background: rgba(245, 108, 108, 0.2);
+  background: var(--el-color-danger-light-9);
 }
 </style>

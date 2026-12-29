@@ -68,8 +68,11 @@ onMounted(async () => {
             <li><b>SSH 终端</b>：选服务器 → 新建会话，支持多标签。连 Windows 服务器默认进 PowerShell；若要 cmd，输入 <code>cmd</code> 回车即可。标签可弹出独立窗口，关掉弹出窗不会断开会话。</li>
             <li><b>终端快捷键</b>：默认选中文本后用 <code>Ctrl+C</code> 复制，<code>Ctrl+V</code> 粘贴。没有选区时 <code>Ctrl+C</code> 发送中断。可在「设置 → SSH 终端」修改。</li>
             <li><b>lrzsz 文件传输</b>：输入 <code>rz</code> 回车，从最近文件夹、目录树或文件列表定位本地文件，支持多选上传。输入 <code>sz 文件名</code> 回车后选择保存位置。上传下载均可查看进度和取消。</li>
-            <li><b>SSH 心跳</b>：默认关闭。空闲时限为 0 时，可在「设置 → SSH 终端」开启每 30 秒的协议心跳，重新连接后生效。设有空闲时限时不发送心跳。协议心跳不能阻止远端 Shell 空闲登出。</li>
-            <li><b>常用命令</b>：终端右侧「{}」打开片段栏，可分组保存常用命令，点一下即可写入当前会话。支持搜索、拖拽排序；命令随配置导入导出。</li>
+            <li>在「服务器 → 编辑」开启 <b>SSH 保活</b>，终端和跳板连接会定期检查链路，忽略本机空闲时限。网络断线后原标签后台自动恢复，只在状态栏显示。要结束保活，请关闭标签。</li>
+            <li>恢复期间可以查看和查找已有输出。为防止误执行，暂停键盘输入且不补发命令。主动执行 <code>exit</code>、认证失败、服务器指纹异常或连接配置变化时不会自动登录。普通 Linux Bash 开启保活后请新建会话；登录配置支持 PROMPT_COMMAND 缺省钩子且有 <code>base64</code>、并且未开启自动 sudo 时，重连会尝试回到原工作目录。若服务器以 <code>TMOUT</code> 注销会话，不会反复登录；识别为空闲退出后，切回该终端或点击终端即可唤醒，也可按 Enter。</li>
+            <li>按 <code>Ctrl+Shift+P</code> 切换标签或新建连接，可组合搜索分组、主机、用户名和地址。按 <code>Ctrl+Shift+F</code> 查找当前终端内容，用 <code>Enter</code> 和 <code>Shift+Enter</code> 跳转，按 <code>Esc</code> 退出查找。上滚查看历史后，点「回到最新」继续跟随输出。</li>
+            <li>运行长任务时，在快速切换面板选中开启保活的 Linux 主机，按 <code>Ctrl+Enter</code> <b>新建 tmux 终端</b>。需远端已安装 tmux，且未开启自动 sudo。网络恢复后可接回仍在运行的进程。关闭标签会留下远端会话，关闭前可点击状态栏的会话名复制接回命令。tmux 下请用 SFTP 传文件；普通 Bash 会话不保留进程，长任务请使用 tmux。</li>
+            <li>点击终端右上角的「{}」打开<b>常用命令</b>。可按分组保存和搜索，选择「粘贴」修改参数或「执行」直接运行。命令随配置导入导出。</li>
             <li><b>SFTP 文件管理</b>：双栏浏览本地与远端；支持拖拽上传/下载、框选、右键新建/重命名/删除。上传进度会在离开终端页时以浮动条显示，可随时取消。</li>
             <li><b>快捷目录</b>：SFTP 顶部可添加公共快捷路径，也可给某台服务器单独加专属路径，方便反复进出同一目录。</li>
             <li><b>路径同步</b>：SSH 终端里 <code>cd</code> 切换目录后，同一会话的 SFTP 远端路径会跟着更新；在 SFTP 进入目录也会尽量与终端工作目录对齐。</li>
@@ -92,7 +95,7 @@ onMounted(async () => {
           <ul>
             <li>产物超过 24 小时会警告，防止发旧包。</li>
             <li>滚动发布：主服务器替换并健康检查通过后才动备机，线上始终有一台在服务。</li>
-            <li>替换前自动把目标目录备份到负载组配置的「备份目录」（按发布名分开放，回滚从这里恢复）。本地与线上目录一比一覆盖，不删除线上其它文件。项目里可配置忽略规则和白名单（可直接选文件/文件夹，也可复制逗号分隔规则复用）。部署时按「改动起始日」只上传该日及之后改过的文件，每次进入部署页默认今天。部署前可点「预览文件」，按修改时间从新到旧勾选；忽略规则匹配的文件浅色排在后面、默认折叠，勾上后本次会上传。</li>
+            <li>替换前默认完整备份目标目录到负载组配置的「备份目录」（按发布名分开，回滚从这里恢复）；也可选择仅备份与待发布产物相对路径相同的线上已有文件。部分备份回滚只恢复备份过的文件并保留线上新增文件。项目里可配置忽略规则和白名单（可直接选文件/文件夹，也可复制逗号分隔规则复用）。部署时按「改动起始日」只上传该日及之后改过的文件，每次进入部署页默认今天。部署前可点「预览文件」，按修改时间从新到旧勾选；忽略规则匹配的文件浅色排在后面、默认折叠，勾上后本次会上传。</li>
             <li>替换/回滚可自定义停止、启动脚本。Windows 提供 <b>IIS</b>（只停物理路径匹配到的站点或程序池，不停整个 IIS）和 <b>Java</b>（只停对应 Windows 服务）两套方案，可在项目配置里改。</li>
             <li>出问题到「发布历史」点<b>回滚</b>，勾选要恢复的项目（默认同组未回滚的项目，可只选其中一个或多个）。回滚从备份目录恢复 bin 并做健康检查。全部项目都回完后原记录标成「已回滚」；只回一部分时原记录为「部分回滚」，还可继续回其余项目。历史可按负载组筛选，不需要的记录可删除（只删本机记录，服务器备份目录需自行清理）。</li>
           </ul>
@@ -104,7 +107,7 @@ onMounted(async () => {
       <el-collapse-item title="六、前端部署 / Docker 部署" name="frontend">
         <div class="help-body">
           <ul>
-            <li><b>前端部署</b>：本地 dist 打包后一次上传到服务器再解压，避免逐文件 SFTP。项目按环境分组（默认有开发 / 正式，右上角可添加；打开下拉后把鼠标放到某一环境上可上移、下移或删除），顶部切换环境后再部署，避免发错。直接替换或从中转替换时会做发布前快照，可在「发布历史」点<b>回滚</b>恢复；替换成功后删除中转目录。历史可按环境筛选，记录可删除。Windows / Linux 都能部署。同样支持「仅上传到中转」和「从中转替换」。</li>
+            <li><b>前端部署</b>：本地 dist 打包后一次上传到服务器再解压，避免逐文件 SFTP。项目按环境分组（默认有开发 / 正式，右上角可添加；打开下拉后把鼠标放到某一环境上可上移、下移或删除），顶部切换环境后再部署，避免发错。替换前默认完整备份，也可选择仅备份与待发布文件相对路径相同的线上已有文件；部分备份回滚只恢复备份过的文件并保留新增文件。若开启删除多余文件，删除项无法从部分备份恢复，需要完整回滚时使用完整备份。可关闭备份；仅上传到中转不备份。可在「发布历史」点<b>回滚</b>恢复；替换成功后删除中转目录。历史可按环境筛选，记录可删除。Windows / Linux 都能部署。同样支持「仅上传到中转」和「从中转替换」。</li>
             <li><b>Docker 部署</b>：点「执行」按配置顺序跑 compose 命令，输出实时回显。目标可分组，双击分组名称即可改名。</li>
             <li>新增前端项目：「前端部署 → 添加项目」，填本地 dist 目录和服务器 nginx 目录即可。</li>
           </ul>
@@ -138,8 +141,8 @@ onMounted(async () => {
           <p><b>工具说明：</b></p>
           <ul>
             <li><code>list_config</code>：查看可部署目标（负载组/项目/前端/Docker/服务器），不含密码。部署前先调它拿 id。</li>
-            <li><code>backend_deploy</code>：必填 <code>groupId</code>、<code>releaseName</code>（格式 <code>yyyyMMdd-功能名</code>）。可选 <code>projectIds</code>、<code>mode</code>。返回 <code>taskId</code>。替换前备份到负载组的备份目录。</li>
-            <li><code>frontend_deploy</code>：必填 <code>targetIds</code>。可选 <code>mode</code>、<code>backupSibling</code>。</li>
+            <li><code>backend_deploy</code>：必填 <code>groupId</code>、<code>releaseName</code>（格式 <code>yyyyMMdd-功能名</code>）。可选 <code>projectIds</code>、<code>mode</code>、<code>backupMode</code>（<code>full</code> / <code>overwritten</code>，默认 <code>full</code>）。后端完整备份默认开启；<code>overwritten</code> 仅备份与待发布产物相对路径一致的线上已有文件，部分回滚只恢复备份过的文件并保留新增文件。返回 <code>taskId</code>。</li>
+            <li><code>frontend_deploy</code>：必填 <code>targetIds</code>。可选 <code>mode</code>、<code>backupMode</code>（<code>full</code> / <code>overwritten</code>，默认 <code>full</code>）、<code>backupSibling</code>。前端可关闭备份；仅上传到中转不备份。若开启删除多余文件，部分备份不包含删除项；需要完整回滚时用完整备份。</li>
             <li><code>get_task_status</code>：必填 <code>taskId</code>。建议 <code>waitSeconds=60</code> 轮询，直到 <code>state</code> 为 <code>success</code> / <code>failed</code> / <code>cancelled</code>（最长 300 秒）。</li>
             <li><code>list_releases</code> / <code>list_frontend_releases</code>：最近发布历史；回滚用这里的 <code>releaseId</code>。后端记录里的 <code>rolledBackProjectIds</code> 是已回过的项目。</li>
             <li><code>rollback</code> / <code>frontend_rollback</code>：回滚一次发布（需完全访问）。后端仅 <code>success</code> 可回滚，可选 <code>projectIds</code> 只回其中部分项目；前端还需带 <code>backupSuffix</code>。</li>

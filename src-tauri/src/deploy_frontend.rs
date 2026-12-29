@@ -2,10 +2,12 @@
 
 use crate::config::{AppConfig, OsType};
 use crate::deploy_backend::{zip_local_mtime, DeployMode};
+use crate::deploy_backup::{overwritten_backup_script, overwritten_restore_script, powershell_path, BackupMode};
 use crate::events::TaskLogger;
 use crate::ssh::{self, SshConnection};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -22,6 +24,9 @@ pub struct FrontendDeployOptions {
     /// 替换前备份线上目录，供发布历史回滚
     #[serde(default)]
     pub backup_sibling: bool,
+    /// 备份范围默认全量；overwritten 仅备份会被本次产物覆盖的文件。
+    #[serde(default)]
+    pub(crate) backup_mode: BackupMode,
 }
 
 fn default_mode() -> DeployMode {
@@ -44,6 +49,12 @@ pub struct FrontendReleaseRecord {
     /// 线上快照后缀：{remoteDir}.rollback-{suffix}，无则不可回滚
     #[serde(default)]
     pub backup_suffix: Option<String>,
+    /// 历史缺省为全量备份，兼容已有发布记录。
+    #[serde(default)]
+    pub(crate) backup_mode: BackupMode,
+    /// 部分备份成功后才登记项目及服务器，防止回滚尚未发布或后来新增的主机。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    backup_servers: BTreeMap<String, Vec<String>>,
     pub status: String,
     pub message: String,
 }
@@ -91,6 +102,8 @@ fn record_frontend_rollback(source: &FrontendReleaseRecord) {
             server_names: source.server_names.clone(),
             server_ids: source.server_ids.clone(),
             backup_suffix: None,
+            backup_mode: source.backup_mode,
+            backup_servers: BTreeMap::new(),
             status: "rollback".into(),
             message: format!("已回滚到 {} 发布前的备份", source.created_at),
         },
@@ -262,16 +275,15 @@ fn rollback_backup_dir(live_dir: &str, suffix: &str) -> String {
 
 /// 按服务器系统执行脚本：Windows 用 PowerShell，Linux 用 sh
 async fn run_os_script(conn: &SshConnection, script: &str, logger: &TaskLogger) -> Result<()> {
-    let command = match conn.server.os {
-        OsType::Windows => ssh::powershell_command(script),
-        OsType::Linux => conn.linux_command(script),
-    };
     let mut line_callback = |line: &str| {
         if !line.trim().is_empty() {
             logger.info(format!("  [{}] {}", conn.server.name, line));
         }
     };
-    let output = ssh::exec(conn, &command, Some(&mut line_callback)).await?;
+    let output = match conn.server.os {
+        OsType::Windows => ssh::exec_powershell_script(conn, script, Some(&mut line_callback)).await?,
+        OsType::Linux => ssh::exec(conn, &conn.linux_command(script), Some(&mut line_callback)).await?,
+    };
     if !output.success() {
         bail!(
             "服务器 {} 执行脚本失败(退出码 {}): {}",
@@ -363,19 +375,40 @@ fn same_native_dir(os: OsType, left: &str, right: &str) -> bool {
 fn staging_cleanup_script(os: OsType, staging: &str, live: &str) -> String {
     if same_native_dir(os, staging, live) { return String::new(); }
     let staging = native_path(os, trim_dir(staging));
+    let live = native_path(os, trim_dir(live));
     match os {
         OsType::Windows => format!(
-            r#"if (-not (Test-Path -LiteralPath '{staging}')) {{ Write-Output '中转目录不存在，无需删除'; exit 0 }}
-Remove-Item -LiteralPath '{staging}' -Recurse -Force
-Write-Output '已删除中转目录 {staging}'
+            r#"$ErrorActionPreference = 'Stop'
+$staging = [IO.Path]::GetFullPath({staging}).TrimEnd('\') + '\'
+$live = [IO.Path]::GetFullPath({live}).TrimEnd('\') + '\'
+if (-not (Test-Path -LiteralPath $staging)) {{ Write-Output '中转目录不存在，无需删除'; exit 0 }}
+if ($staging -eq [IO.Path]::GetPathRoot($staging) -or
+    $staging.StartsWith($live, [StringComparison]::OrdinalIgnoreCase) -or
+    $live.StartsWith($staging, [StringComparison]::OrdinalIgnoreCase)) {{
+  Write-Output '中转目录与线上目录重叠或为根目录，跳过删除'; exit 0
+}}
+for ($dir = $staging.TrimEnd('\'); $dir -and $dir -ne [IO.Path]::GetPathRoot($dir).TrimEnd('\'); $dir = [IO.Path]::GetDirectoryName($dir)) {{
+  if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{
+    Write-Output '中转路径含目录联接或符号链接，跳过删除'; exit 0
+  }}
+}}
+Remove-Item -LiteralPath $staging -Recurse -Force
+Write-Output ('已删除中转目录 ' + $staging)
 exit 0"#,
-            staging = escape_ps(&staging),
+            staging = powershell_path(&staging),
+            live = powershell_path(&live),
         ),
         OsType::Linux => format!(
             r#"if [ ! -d '{staging}' ]; then echo '中转目录不存在，无需删除'; exit 0; fi
-rm -rf '{staging}'
+staging=$(readlink -m -- '{staging}') || exit 1
+live=$(readlink -m -- '{live}') || exit 1
+if [ "$staging" = / ] || [ "$live" = / ]; then echo '中转或线上目录为根目录，跳过删除'; exit 0; fi
+case "$live/" in "$staging/"*) echo '中转目录与线上目录重叠，跳过删除'; exit 0;; esac
+case "$staging/" in "$live/"*) echo '中转目录与线上目录重叠，跳过删除'; exit 0;; esac
+rm -rf '{staging}' || exit 1
 echo '已删除中转目录 {staging}'"#,
             staging = escape_sh(&staging),
+            live = escape_sh(&live),
         ),
     }
 }
@@ -391,6 +424,35 @@ async fn remove_staging_dir(
         logger.warn("中转目录与线上目录相同，跳过删除中转");
         return Ok(());
     }
+    run_os_script(conn, &script, logger).await
+}
+
+/// 清理覆盖备份直发使用的独立临时目录和上传包，两者均由当前任务生成。
+async fn remove_incoming_files(
+    conn: &SshConnection,
+    incoming_dir: &str,
+    remote_zip: &str,
+    logger: &TaskLogger,
+) -> Result<()> {
+    let os = conn.server.os;
+    let incoming = native_path(os, incoming_dir);
+    let zip = native_path(os, remote_zip);
+    let script = match os {
+        OsType::Windows => format!(
+            r#"$ErrorActionPreference = 'Stop'
+$incoming = {}
+$zip = {}
+if (Test-Path -LiteralPath $incoming) {{ Remove-Item -LiteralPath $incoming -Recurse -Force }}
+if (Test-Path -LiteralPath $zip) {{ Remove-Item -LiteralPath $zip -Force }}"#,
+            powershell_path(&incoming),
+            powershell_path(&zip),
+        ),
+        OsType::Linux => format!(
+            "rm -rf -- '{}' && rm -f -- '{}'",
+            escape_sh(&incoming),
+            escape_sh(&zip),
+        ),
+    };
     run_os_script(conn, &script, logger).await
 }
 
@@ -609,19 +671,22 @@ async fn extract_zip(
             let copy_switch = if delete_extraneous { "/MIR" } else { "/E" };
             format!(
                 r#"$ErrorActionPreference = 'Continue'
-$zip = '{zip}'
-$dest = '{dest}'
-$extract = if ({delete}) {{ '{dest}.extract-tmp' }} else {{ $dest }}
+$zip = {zip}
+$dest = {dest}
+$extract = if ({delete}) {{ $dest + '.extract-tmp' }} else {{ $dest }}
 if (-not (Test-Path -LiteralPath $zip)) {{ Write-Output '压缩包不存在'; exit 4 }}
-if (Test-Path -LiteralPath $extract) {{ if ($extract -ne $dest) {{ Remove-Item -LiteralPath $extract -Recurse -Force }} }}
-if (-not (Test-Path -LiteralPath $extract)) {{ New-Item -ItemType Directory -Path $extract -Force | Out-Null }}
+try {{
+  if ($extract -ne $dest -and (Test-Path -LiteralPath $extract)) {{ Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction Stop }}
+  [IO.Directory]::CreateDirectory($extract) | Out-Null
+}} catch {{ Write-Output $_; exit 6 }}
 Write-Output '开始解压压缩包（文件较多时需要一些时间）…'
 $tar = Get-Command tar -ErrorAction SilentlyContinue
 if ($tar) {{
   & tar -xf $zip -C $extract
   if ($LASTEXITCODE -ne 0) {{ Write-Output 'tar 解压失败'; exit 6 }}
 }} else {{
-  Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+  try {{ Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force -ErrorAction Stop }}
+  catch {{ Write-Output $_; exit 6 }}
 }}
 Write-Output '压缩包已解压'
 if ({delete}) {{
@@ -635,8 +700,8 @@ if ({delete}) {{
 Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
 Write-Output '解压覆盖完成'
 exit 0"#,
-                zip = escape_ps(&zip_path),
-                dest = escape_ps(&dest_dir),
+                zip = powershell_path(&zip_path),
+                dest = powershell_path(&dest_dir),
                 delete = if delete_extraneous { "$true" } else { "$false" },
                 copy_switch = copy_switch,
             )
@@ -683,7 +748,7 @@ echo '解压覆盖完成'"#,
 dest='{dest}'
 if [ ! -f "$zip" ]; then echo '压缩包不存在'; exit 4; fi
 echo '开始解压压缩包到线上目录（文件较多时需要一些时间）…'
-mkdir -p "$dest"
+mkdir -p "$dest" || exit 6
 if command -v unzip >/dev/null 2>&1; then
   unzip -o -q "$zip" -d "$dest" || exit 6
 elif command -v python3 >/dev/null 2>&1; then
@@ -739,6 +804,52 @@ cp -a '{live}' '{backup}' && echo '备份完成 -> {backup}'"#,
     run_os_script(conn, &script, logger).await
 }
 
+/// 根据备份范围创建快照；覆盖备份只读取 source_dir 中将写入的同路径文件。
+async fn backup_for_release(
+    conn: &SshConnection,
+    source_dir: &str,
+    live_dir: &str,
+    backup_dir: &str,
+    mode: BackupMode,
+    logger: &TaskLogger,
+) -> Result<()> {
+    match mode {
+        BackupMode::Full => snapshot_backup(conn, live_dir, backup_dir, logger).await,
+        BackupMode::Overwritten => {
+            let os = conn.server.os;
+            let script = overwritten_backup_script(
+                os,
+                &native_path(os, trim_dir(source_dir)),
+                &native_path(os, trim_dir(live_dir)),
+                &native_path(os, trim_dir(backup_dir)),
+            );
+            run_os_script(conn, &script, logger).await
+        }
+    }
+}
+
+/// 根据记录恢复备份；部分备份只恢复已备份文件，不删除其他线上文件。
+async fn restore_release_backup(
+    conn: &SshConnection,
+    backup_dir: &str,
+    live_dir: &str,
+    mode: BackupMode,
+    logger: &TaskLogger,
+) -> Result<()> {
+    match mode {
+        BackupMode::Full => restore_from_backup(conn, backup_dir, live_dir, logger).await,
+        BackupMode::Overwritten => {
+            let os = conn.server.os;
+            let script = overwritten_restore_script(
+                os,
+                &native_path(os, trim_dir(backup_dir)),
+                &native_path(os, trim_dir(live_dir)),
+            );
+            run_os_script(conn, &script, logger).await
+        }
+    }
+}
+
 /// 把备份目录恢复到线上
 async fn restore_from_backup(
     conn: &SshConnection,
@@ -784,6 +895,7 @@ async fn replace_from_staging(
     staging: &str,
     live: &str,
     delete_extraneous: bool,
+    allow_copy_fallback: bool,
     logger: &TaskLogger,
 ) -> Result<()> {
     let staging = native_path(conn.server.os, trim_dir(staging));
@@ -794,21 +906,36 @@ async fn replace_from_staging(
             let extra_hint = if delete_extraneous { "（含删除多余文件）" } else { "" };
             format!(
                 r#"$ErrorActionPreference = 'Continue'
-if (-not (Test-Path -LiteralPath '{staging}')) {{ Write-Output '中转目录不存在: {staging}'; exit 4 }}
+$stagingDir = {staging}
+$liveDir = {live}
+if (-not (Test-Path -LiteralPath $stagingDir -PathType Container)) {{ Write-Output ('中转目录不存在: ' + $stagingDir); exit 4 }}
 Write-Output '开始把中转目录同步到线上…'
-if (-not (Test-Path -LiteralPath '{live}')) {{ New-Item -ItemType Directory -Path '{live}' -Force | Out-Null }}
-robocopy '{staging}' '{live}' {copy_switch} /R:5 /W:2 /NP /NFL /NDL | Out-Null
+robocopy $stagingDir $liveDir {copy_switch} /R:5 /W:2 /NP /NFL /NDL | Out-Null
 if ($LASTEXITCODE -ge 8) {{ Write-Output '替换失败'; exit 3 }}
-Write-Output '已同步中转内容到 {live}{extra_hint}'
+Write-Output ('已同步中转内容到 ' + $liveDir + '{extra_hint}')
 exit 0"#,
-                staging = escape_ps(&staging),
-                live = escape_ps(&live),
+                staging = powershell_path(&staging),
+                live = powershell_path(&live),
                 copy_switch = copy_switch,
                 extra_hint = extra_hint,
             )
         }
         OsType::Linux => {
-            if delete_extraneous {
+            if delete_extraneous && allow_copy_fallback {
+                format!(
+                    r#"if [ ! -d '{staging}' ]; then echo '临时产物目录不存在'; exit 4; fi
+if command -v rsync >/dev/null 2>&1; then
+  mkdir -p '{live}' || exit 3
+  rsync -a --delete '{staging}/' '{live}/' || exit 3
+else
+  rm -rf '{live}' || exit 3
+  mv '{staging}' '{live}' || exit 3
+fi
+echo '已同步产物内容到线上（含删除多余文件）'"#,
+                    staging = escape_sh(&staging),
+                    live = escape_sh(&live),
+                )
+            } else if delete_extraneous {
                 format!(
                     r#"if [ ! -d '{staging}' ]; then echo '中转目录不存在: {staging}'; exit 4; fi
 echo '开始把中转目录同步到线上…'
@@ -902,17 +1029,24 @@ pub async fn run_frontend_deploy(
         target_names.join("、"),
         server_names.join("、")
     ));
+    let partial = backup_suffix.is_some() && options.backup_mode == BackupMode::Overwritten;
     match options.mode {
         DeployMode::Stage => logger.info("步骤：打包本地产物 → 连接服务器 → 上传压缩包 → 解压到中转目录"),
+        DeployMode::Full if partial => logger.info("步骤：上传并解压到临时目录 → 备份将覆盖的文件 → 更新线上目录"),
+        DeployMode::Replace if partial => logger.info("步骤：按中转产物备份将覆盖的文件 → 从中转目录替换到线上"),
+        DeployMode::Full if backup_suffix.is_none() => logger.info("步骤：打包本地产物 → 上传压缩包 → 服务器解压覆盖"),
+        DeployMode::Replace if backup_suffix.is_none() => logger.info("步骤：连接服务器 → 从中转目录替换到线上"),
         DeployMode::Full => logger.info("步骤：打包本地产物 → 连接服务器 → 备份线上目录 → 上传压缩包 → 服务器解压覆盖"),
         DeployMode::Replace => logger.info("步骤：连接服务器 → 备份线上目录 → 从中转目录替换到线上"),
     };
 
+    let mut backup_servers = BTreeMap::new();
     let deploy_result = deploy_frontend_targets(
         &config,
         &targets,
         &options,
         backup_suffix.as_deref(),
+        &mut backup_servers,
         &logger,
         &cancel,
         mode_text,
@@ -928,7 +1062,9 @@ pub async fn run_frontend_deploy(
         target_names,
         server_names,
         server_ids,
-        backup_suffix,
+        backup_suffix: backup_suffix.filter(|_| !partial || !backup_servers.is_empty()),
+        backup_mode: options.backup_mode,
+        backup_servers,
         status: match (&deploy_result, options.mode) {
             (Ok(()), DeployMode::Stage) => "staged".into(),
             (Ok(()), _) => "success".into(),
@@ -942,11 +1078,14 @@ pub async fn run_frontend_deploy(
     deploy_result
 }
 
+/// 依次发布每个目标，仅在部分备份落盘后、覆盖前把该主机加入 backup_servers。
+#[allow(clippy::too_many_arguments)]
 async fn deploy_frontend_targets(
     config: &AppConfig,
     targets: &[crate::config::FrontendTarget],
     options: &FrontendDeployOptions,
     backup_suffix: Option<&str>,
+    backup_servers: &mut BTreeMap<String, Vec<String>>,
     logger: &TaskLogger,
     cancel: &CancellationToken,
     mode_text: &str,
@@ -1092,6 +1231,61 @@ async fn deploy_frontend_targets(
                     .await?;
                     logger.success(format!("{} 中转完成", label));
                 }
+                DeployMode::Full if backup_suffix.is_some() && options.backup_mode == BackupMode::Overwritten => {
+                    // 唯一相邻临时目录承载新产物，不能使用线上或共享中转目录作为清理目标。
+                    let (temp_zip, archive_id) = packed_zip.as_ref().expect("full 需要打包");
+                    let incoming_dir = format!(
+                        "{}.incoming-{}",
+                        trim_dir(&target.remote_dir),
+                        uuid::Uuid::new_v4().simple(),
+                    );
+                    let remote_zip = join_native(
+                        conn.server.os,
+                        &parent_dir(&target.remote_dir),
+                        &format!(".shhd-fe-{}.zip", archive_id),
+                    );
+                    let suffix = backup_suffix.expect("覆盖备份已有后缀");
+                    let result = async {
+                        let upload_span = server_span.slice(0.08, 0.60);
+                        upload_file(
+                            &conn, &temp_zip.0, &remote_zip, logger, upload_span.start,
+                            upload_span.width(), &format!("[{}] 上传压缩包", label),
+                        ).await?;
+                        with_heartbeat(
+                            logger, cancel, &server_span.slice(0.60, 0.72),
+                            &format!("[{}] 解压待发布产物", label),
+                            extract_zip(&conn, &remote_zip, &incoming_dir, false, logger),
+                        ).await?;
+                        with_heartbeat(
+                            logger, cancel, &server_span.slice(0.72, 0.84),
+                            &format!("[{}] 备份将被覆盖的文件", label),
+                            backup_for_release(
+                                &conn, &incoming_dir, &target.remote_dir,
+                                &rollback_backup_dir(&target.remote_dir, suffix),
+                                options.backup_mode, logger,
+                            ),
+                        ).await?;
+                        backup_servers.entry(target.id.clone()).or_default().push(server_id.clone());
+                        with_heartbeat(
+                            logger, cancel, &server_span.slice(0.84, 0.96),
+                            &format!("[{}] 更新线上目录", label),
+                            replace_from_staging(
+                                &conn, &incoming_dir, &target.remote_dir,
+                                target.delete_extraneous, true, logger,
+                            ),
+                        ).await
+                    }.await;
+                    if !cancel.is_cancelled() {
+                        if let Err(error) = remove_incoming_files(&conn, &incoming_dir, &remote_zip, logger).await {
+                            logger.warn(format!("{} 清理临时产物失败: {:#}", label, error));
+                        }
+                    }
+                    result?;
+                    if let Err(error) = remove_staging_dir(&conn, &staging_dir, &target.remote_dir, logger).await {
+                        logger.warn(format!("{} 已更新，但删除中转目录失败: {:#}", label, error));
+                    }
+                    logger.success(format!("{} 部署完成", label));
+                }
                 DeployMode::Full => {
                     if let Some(suffix) = backup_suffix {
                         with_heartbeat(
@@ -1152,14 +1346,19 @@ async fn deploy_frontend_targets(
                             cancel,
                             &server_span.slice(0.08, 0.40),
                             &format!("[{}] 备份线上目录（用于回滚）", label),
-                            snapshot_backup(
+                            backup_for_release(
                                 &conn,
+                                &staging_dir,
                                 &target.remote_dir,
                                 &rollback_backup_dir(&target.remote_dir, suffix),
+                                options.backup_mode,
                                 logger,
                             ),
                         )
                         .await?;
+                        if options.backup_mode == BackupMode::Overwritten {
+                            backup_servers.entry(target.id.clone()).or_default().push(server_id.clone());
+                        }
                     }
                     let replace_from = if backup_suffix.is_some() { 0.40 } else { 0.08 };
                     with_heartbeat(
@@ -1172,6 +1371,7 @@ async fn deploy_frontend_targets(
                             &staging_dir,
                             &target.remote_dir,
                             target.delete_extraneous,
+                            false,
                             logger,
                         ),
                     )
@@ -1195,6 +1395,24 @@ async fn deploy_frontend_targets(
     Ok(())
 }
 
+/// 从当前配置中取出本次发布允许恢复的项目和服务器。
+fn rollback_targets(config: &AppConfig, record: &FrontendReleaseRecord) -> Vec<crate::config::FrontendTarget> {
+    config.frontend_targets.iter()
+        .filter(|target| record.target_ids.contains(&target.id))
+        .cloned()
+        .filter_map(|mut target| {
+            if record.backup_mode == BackupMode::Overwritten {
+                let servers = record.backup_servers.get(&target.id)?;
+                target.server_ids.retain(|id| servers.contains(id));
+                if target.server_ids.is_empty() {
+                    return None;
+                }
+            }
+            Some(target)
+        })
+        .collect()
+}
+
 /// 回滚：把线上目录恢复为该次发布前的快照
 pub async fn run_frontend_rollback(
     config: AppConfig,
@@ -1215,14 +1433,9 @@ pub async fn run_frontend_rollback(
         .filter(|value| !value.is_empty())
         .context("该记录没有发布前备份，无法回滚（请勾选「替换前备份」后再发布）")?;
 
-    let targets: Vec<_> = config
-        .frontend_targets
-        .iter()
-        .filter(|target| record.target_ids.contains(&target.id))
-        .cloned()
-        .collect();
+    let targets = rollback_targets(&config, &record);
     if targets.is_empty() {
-        bail!("发布记录中的项目在当前配置中不存在，无法回滚");
+        bail!("当前配置中找不到带备份的项目和服务器，无法回滚");
     }
 
     logger.progress(1.0, "开始回滚");
@@ -1231,7 +1444,10 @@ pub async fn run_frontend_rollback(
         record.target_names.join("、"),
         record.group_name
     ));
-    logger.info("步骤：连接服务器 → 用发布前快照覆盖线上目录");
+    logger.info(match record.backup_mode {
+        BackupMode::Full => "步骤：连接服务器 → 用发布前快照覆盖线上目录",
+        BackupMode::Overwritten => "仅还原本次覆盖的文件，保留线上其他文件",
+    });
 
     let total_steps = targets
         .iter()
@@ -1268,10 +1484,11 @@ pub async fn run_frontend_rollback(
                 &cancel,
                 &span.slice(0.12, 1.0),
                 &format!("[{}] 从备份恢复线上目录", label),
-                restore_from_backup(
+                restore_release_backup(
                     &conn,
                     &rollback_backup_dir(&target.remote_dir, suffix),
                     &target.remote_dir,
+                    record.backup_mode,
                     &logger,
                 ),
             )
@@ -1289,7 +1506,34 @@ pub async fn run_frontend_rollback(
 
 #[cfg(test)]
 mod tests {
-    use super::{staging_cleanup_script, OsType};
+    use super::{powershell_path, staging_cleanup_script, OsType};
+
+    /// 失败发布只恢复成功备份过的项目和主机。旧版完整快照继续按原规则处理。
+    #[test]
+    fn rollback_skips_unbacked_servers_after_partial_deploy() {
+        let mut config = super::AppConfig::default();
+        for id in ["alpha", "beta"] {
+            config.frontend_targets.push(serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "serverIds": ["first", "second"],
+                "localDir": "dist", "remoteDir": format!("/srv/{id}"),
+            })).unwrap());
+        }
+        let mut json = serde_json::json!({
+            "id": "release", "createdAt": "2026-12-29", "mode": "full", "groupName": "test",
+            "targetIds": ["alpha","beta"], "targetNames": ["alpha","beta"], "serverNames": [],
+            "status": "failed", "message": "", "backupSuffix": "test",
+        });
+        let legacy: super::FrontendReleaseRecord = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(legacy.backup_mode, super::BackupMode::Full);
+        assert_eq!(super::rollback_targets(&config, &legacy).len(), 2);
+        json["backupMode"] = serde_json::json!("overwritten");
+        json["backupServers"] = serde_json::json!({"alpha": ["first"]});
+        let partial = serde_json::from_value(json).unwrap();
+        let selected = super::rollback_targets(&config, &partial);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "alpha");
+        assert_eq!(selected[0].server_ids, ["first"]);
+    }
 
     #[test]
     fn windows_cleanup_deletes_staging_dir() {
@@ -1298,9 +1542,10 @@ mod tests {
             r"D:\www\app-staging",
             r"D:\www\app",
         );
-        assert!(script.contains("Remove-Item -LiteralPath 'D:\\www\\app-staging'"));
+        assert!(script.contains(&format!("$staging = [IO.Path]::GetFullPath({})", powershell_path(r"D:\www\app-staging"))));
+        assert!(script.contains("Remove-Item -LiteralPath $staging"));
         assert!(script.contains("已删除中转目录"));
-        assert!(!script.contains("Remove-Item -LiteralPath 'D:\\www\\app'"));
+        assert!(!script.contains("Remove-Item -LiteralPath $live"));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 import { markRaw } from "vue";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
 import { ElMessage } from "element-plus";
 import { defaultTerminalShortcuts, getTerminalShortcuts, terminalShortcutFromEvent } from "./terminalShortcuts";
 
@@ -10,6 +11,8 @@ import { defaultTerminalShortcuts, getTerminalShortcuts, terminalShortcutFromEve
 export function createSshTerminal() {
   const terminal = markRaw(
     new Terminal({
+      // 搜索插件的结果高亮依赖 xterm 6 的 registerDecoration 接口。
+      allowProposedApi: true,
       fontFamily: "Cascadia Code, Consolas, Menlo, Monaco, monospace",
       fontSize: 14,
       lineHeight: 1,
@@ -46,10 +49,13 @@ export function createSshTerminal() {
     })
   );
   const fitAddon = markRaw(new FitAddon());
+  const searchAddon = markRaw(new SearchAddon());
   terminal.loadAddon(fitAddon);
-  return { terminal, fitAddon };
+  terminal.loadAddon(searchAddon);
+  return { terminal, fitAddon, searchAddon };
 }
 
+/** 将当前终端选区写入剪贴板，不向 SSH 发送按键。 */
 export async function copyTerminalSelection(terminal: Terminal) {
   const text = terminal.getSelection();
   if (!text) {
@@ -64,11 +70,13 @@ export async function copyTerminalSelection(terminal: Terminal) {
   }
 }
 
-export async function pasteTerminalClipboard(terminal: Terminal, canPaste: () => boolean, restoreFocus = false) {
-  if (!canPaste()) return;
+/** 异步读取剪贴板前后都验证同一连接，防止把密码或命令粘贴到重连后的 shell。 */
+export async function pasteTerminalClipboard(terminal: Terminal, inputGeneration: () => number | null, restoreFocus = false) {
+  const generation = inputGeneration();
+  if (generation === null) return;
   try {
     const text = await navigator.clipboard.readText();
-    if (!text || !canPaste()) return;
+    if (!text || inputGeneration() !== generation) return;
     terminal.paste(text);
     if (restoreFocus) terminal.focus();
   } catch {
@@ -76,7 +84,13 @@ export async function pasteTerminalClipboard(terminal: Terminal, canPaste: () =>
   }
 }
 
-export function bindTerminalClipboard(terminal: Terminal, canPaste: () => boolean) {
+/** 优先保留自定义复制、粘贴和 Ctrl+C 中断语义，再处理查找等本地操作。 */
+export function bindTerminalClipboard(
+  terminal: Terminal,
+  inputGeneration: () => number | null,
+  onFind: () => void,
+  onSwitch?: () => void,
+) {
   terminal.attachCustomKeyEventHandler((event) => {
     if (event.type !== "keydown") return true;
     const shortcut = terminalShortcutFromEvent(event);
@@ -91,7 +105,14 @@ export function bindTerminalClipboard(terminal: Terminal, canPaste: () => boolea
     }
     if (shortcut === paste) {
       event.preventDefault();
-      if (!event.repeat) void pasteTerminalClipboard(terminal, canPaste);
+      if (!event.repeat) void pasteTerminalClipboard(terminal, inputGeneration);
+      return false;
+    }
+    const handle = shortcut === "Ctrl+Shift+F" ? onFind : shortcut === "Ctrl+Shift+P" ? onSwitch : undefined;
+    if (handle) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) handle();
       return false;
     }
     return true;
@@ -110,5 +131,6 @@ export function parsePopoutHash() {
     sessionId,
     title: query.get("title") || "SSH",
     serverId: query.get("serverId") || "",
+    address: query.get("address") || "",
   };
 }

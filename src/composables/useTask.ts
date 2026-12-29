@@ -17,6 +17,7 @@ export interface LogLine {
 
 export type TaskFinalState = "" | "success" | "failed" | "cancelled";
 
+/** 部署与上传任务共用的进度、取消和监听资源释放接口。 */
 export interface DeployTask {
   title: string;
   pageKey: string;
@@ -30,6 +31,8 @@ export interface DeployTask {
   route?: Ref<string>;
   attach: (taskId: string) => Promise<void>;
   cancel: () => Promise<void>;
+  /** 解除本任务注册的事件监听。 */
+  dispose: () => void;
 }
 
 function createTaskState(title: string, pageKey: string): DeployTask {

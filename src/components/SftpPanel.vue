@@ -66,6 +66,7 @@ const remotePathInput = ref('/')
 const remoteEntries = ref<SftpEntry[]>([])
 const remoteLoading = ref(false)
 const remoteReady = ref(false)
+let remoteRequest = 0
 const remoteSelectedRows = ref<SftpEntry[]>([])
 const remoteSelectedPath = ref('')
 const remoteAnchorPath = ref('')
@@ -290,6 +291,7 @@ function isAbsoluteRemotePath(path: string) {
   return /^[A-Za-z]:[\\/]?/.test(trimmed)
 }
 
+/** 只接受最近一次远端目录请求，避免旧响应把列表和待同步路径切回上一个目录。 */
 async function loadRemoteDir(path: string) {
   if (props.active === false) return
   if (!props.serverId) {
@@ -301,16 +303,21 @@ async function loadRemoteDir(path: string) {
     ElMessage.error(`远端路径无效: ${target}`)
     return
   }
+  const request = ++remoteRequest
   remoteLoading.value = true
   clearRemoteSelection()
   try {
-    remoteEntries.value = await api.sftpList(props.serverId, target)
+    const entries = await api.sftpList(props.serverId, target)
+    if (request !== remoteRequest) return
+    remoteEntries.value = entries
     setRemotePath(target)
     remoteReady.value = true
   } catch (error) {
+    if (request !== remoteRequest) return
+    remoteReady.value = false
     ElMessage.error(String(error))
   } finally {
-    remoteLoading.value = false
+    if (request === remoteRequest) remoteLoading.value = false
   }
 }
 
@@ -1481,7 +1488,8 @@ function onGlobalClick() {
 }
 
 defineExpose({
-  getCurrentPath: () => remotePath.value,
+  // 初始占位的根目录、正在加载或未能打开的路径都不能回写 SSH。
+  getCurrentPath: () => remoteReady.value && !remoteLoading.value ? remotePath.value : '',
   openPath: (path: string) => {
     if (!isAbsoluteRemotePath(path)) return
     loadRemoteDir(path)
@@ -1800,7 +1808,7 @@ onUnmounted(async () => {
 }
 
 .pane-divider {
-  color: #5a6578;
+  color: var(--app-muted);
 }
 
 .sftp-server {
@@ -1903,7 +1911,7 @@ onUnmounted(async () => {
 }
 
 .shortcut-chip.is-dedicated {
-  border-color: rgba(61, 214, 140, 0.35);
+  border-color: var(--el-color-primary-light-5);
 }
 
 .shortcut-chip-label {
@@ -1919,13 +1927,13 @@ onUnmounted(async () => {
   width: 14px;
   height: 14px;
   border-radius: 4px;
-  color: #5a6578;
+  color: var(--app-muted);
   line-height: 1;
 }
 
 .shortcut-chip-remove:hover {
-  color: #ff6b6b;
-  background: rgba(255, 107, 107, 0.12);
+  color: var(--app-danger);
+  background: var(--el-color-danger-light-9);
 }
 
 .shortcut-add {
@@ -1984,7 +1992,7 @@ onUnmounted(async () => {
 
 .crumb-sep {
   margin-right: 2px;
-  color: #5a6578;
+  color: var(--app-muted);
 }
 
 .path-form {
@@ -2026,11 +2034,11 @@ onUnmounted(async () => {
 }
 
 .sftp-table :deep(.el-table__body tr.hover-row > td.el-table__cell) {
-  background-color: rgba(61, 214, 140, 0.08) !important;
+  background-color: var(--app-accent-dim) !important;
 }
 
 .sftp-table :deep(.el-table__body tr.is-row-selected > td.el-table__cell) {
-  background-color: rgba(61, 214, 140, 0.18) !important;
+  background-color: var(--el-color-primary-light-8) !important;
 }
 
 .sftp-table :deep(.el-table__body tr.is-hidden-entry > td.el-table__cell) {
@@ -2038,7 +2046,7 @@ onUnmounted(async () => {
 }
 
 .sftp-table :deep(.el-table__body tr.is-hidden-entry .entry-name) {
-  color: #6b7385;
+  color: var(--app-muted);
 }
 
 .sftp-table :deep(.el-table__body td.el-table__cell) {
@@ -2084,7 +2092,7 @@ onUnmounted(async () => {
 }
 
 .icon-dir {
-  color: #6aa8ff;
+  color: var(--app-accent);
   flex-shrink: 0;
 }
 
@@ -2124,7 +2132,7 @@ onUnmounted(async () => {
   border: 1px solid var(--app-border, #2a3344);
   border-radius: 8px;
   background: var(--app-panel, #151a22);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
+  box-shadow: var(--app-shadow);
 }
 
 .ctx-item {
@@ -2140,13 +2148,13 @@ onUnmounted(async () => {
 }
 
 .ctx-item:hover {
-  background: rgba(61, 214, 140, 0.12);
+  background: var(--app-accent-dim);
   color: var(--app-accent, #3dd68c);
 }
 
 .ctx-item.danger:hover {
-  background: rgba(255, 107, 107, 0.12);
-  color: #ff6b6b;
+  background: var(--el-color-danger-light-9);
+  color: var(--app-danger);
 }
 
 .ctx-sep {
@@ -2158,7 +2166,7 @@ onUnmounted(async () => {
 .ctx-label {
   padding: 4px 14px 2px;
   font-size: 11px;
-  color: #5a6578;
+  color: var(--app-muted);
 }
 
 .drop-overlay {
@@ -2180,7 +2188,7 @@ onUnmounted(async () => {
   font-size: 16px;
   font-weight: 600;
   letter-spacing: 0.04em;
-  background: rgba(61, 214, 140, 0.08);
+  background: var(--app-panel);
 }
 
 .upload-progress {
@@ -2191,7 +2199,7 @@ onUnmounted(async () => {
   width: min(640px, calc(100vw - 48px));
   padding: 12px 14px;
   border-radius: var(--app-radius-lg, 10px);
-  background: rgba(21, 26, 34, 0.96);
+  background: var(--app-panel);
   border: 1px solid var(--app-border, #2a3344);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
   z-index: 5000;

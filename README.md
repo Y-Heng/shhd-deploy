@@ -8,9 +8,23 @@
 | 后端部署    | 将本地发布产物部署到 Linux 或 Windows 负载组，支持中转、逐台备份和替换、健康检查及回滚 |
 | 前端部署    | 本地 dist 与服务器 nginx 目录逐文件对比，增量上传；支持中转/替换两段式（中转目录可自定义）与日期备份                                                                   |
 | Docker 部署 | SSH 到 Linux 服务器按顺序执行 compose 命令                                                                                                                             |
-| SSH 终端    | 内置 xterm 多标签终端，Linux/Windows 服务器均可用                                                                                                                      |
+| SSH 终端    | Linux / Windows 多标签终端，支持跳板保活、后台重连、终端查找和快速切换主机 |
 | 远程桌面    | 一键经跳板机建隧道并拉起 mstsc（macOS 调起 Windows App）                                                                                                               |
 | MCP 服务    | 供 AI 客户端（Cursor 等）直接调用部署能力，权限分级可控                                                                                                                |
+
+## SSH 保活与会话恢复
+
+在「服务器 → 编辑」开启「SSH 保活」并保存。新服务器默认关闭。开启后，终端忽略本机空闲时限，连同跳板一起探测网络，无需配置间隔或活跃命令。旧版服务器保留各自的开关，旧版命令不再执行。
+
+网络中断或电脑休眠后，客户端在原标签后台自动恢复，状态只显示在终端状态栏，保留本地滚动记录和窗口大小。重试从 1 秒逐步延长到 30 秒，恢复联网时会提前尝试。关闭标签即停止。已弹出的窗口关闭后会将该标签交还主窗口。普通 SSH 不再对远端 Shell 退出自动重连。
+
+恢复期间输入暂停，不缓存或重放命令、粘贴内容及文件传输。普通连接会重新登录，远端进程可能丢失；主动执行 exit、认证失败、主机指纹异常或连接配置变化时不会自动登录。普通 Linux Bash 开启保活后请新建会话：登录配置支持 PROMPT_COMMAND 缺省钩子且有 base64、并且未开启自动 sudo 时，重连会尝试恢复原工作目录。若服务器以 TMOUT 注销会话，不会反复登录；识别为空闲退出后，切回该终端或点击终端即可唤醒，也可按 Enter。
+
+- `Ctrl+Shift+P` 打开快速切换，可同时搜索分组、名称、地址和账号。上下键选择，回车确认。
+- `Ctrl+Shift+F` 查找当前标签的输出。支持区分大小写、全字匹配，`Enter` 和 `Shift+Enter` 向后或向前查找，`Esc` 返回终端。上滚查看历史后，点「回到最新」继续跟随输出。
+- `Ctrl+Enter` 在快速切换面板中为已开启保活的 Linux 主机新建独立的 tmux 终端。需远端已安装 tmux 并关闭应用的自动 sudo。断网后优先接回原进程和工作目录。服务器重启或 tmux 进程退出后只能新建会话。tmux 内请用 SFTP 传输文件。
+
+普通 SSH 不会自动启用 tmux。关闭 tmux 标签只停止本地连接与重试，远端任务会继续运行。关闭前可点击状态栏的 tmux 会话名复制接回命令。用相同账号登录同一台服务器后，执行该命令即可接回，也可用 `tmux ls` 查看会话列表。
 
 ## 隧道的 IPv4 / 局域网访问
 
@@ -53,8 +67,8 @@
 工具要点：
 
 - **list_config**：拿负载组 / 项目 / 前端 / Docker 的 id。部署前先调。
-- **backend_deploy**：必填 `groupId`、`releaseName`（`yyyyMMdd-功能名`）。可选 `projectIds`、`mode`。返回 `taskId`。替换前备份到负载组配置的备份目录。
-- **frontend_deploy**：必填 `targetIds`。可选 `mode`、`backupSibling`。
+- **backend_deploy**：必填 `groupId`、`releaseName`（`yyyyMMdd-功能名`）。可选 `projectIds`、`mode`、`backupMode`（`full` 完整备份，`overwritten` 仅备份要覆盖的文件；默认 `full`）。按待发布产物的相对路径，只备份线上已有的对应文件。部分备份回滚只恢复已备份文件，线上新增文件会保留。返回 `taskId`。
+- **frontend_deploy**：必填 `targetIds`。可选 `mode`、`backupMode`（`full` / `overwritten`，默认 `full`）和 `backupSibling`。`overwritten` 只备份与待发布产物相对路径相同的线上已有文件；回滚只恢复这些文件并保留新增文件。若开启删除多余文件，被删除的文件不在部分备份内，无法恢复；需要完整回滚时请选择 `full`。可关闭备份；仅上传到中转不备份。
 - **get_task_status**：必填 `taskId`。建议 `waitSeconds=60` 轮询到 `success` / `failed` / `cancelled`（最长 300 秒）。
 - **list_releases / list_frontend_releases**：最近发布历史；回滚用 `releaseId`。
 - **rollback**：后端回滚，仅 `success` 记录可回滚。可选 `projectIds` 只回其中部分项目，省略则全部回滚。
@@ -88,12 +102,22 @@
 
 ```powershell
 npm install          # 安装前端依赖
+npm run typecheck    # Vue 与 TypeScript 类型检查
+npm run build        # 编译前端
 npm run tauri dev    # 开发模式运行
 npm run tauri build  # 打包生成安装程序
 ```
 
 - Windows 产物：`src-tauri\target\release\bundle\nsis\*.exe`
 - macOS 产物：`src-tauri/target/release/bundle/dmg/*.dmg`（Apple 限制，macOS 包只能在 Mac 上构建）
+
+### SSH 终端回归测试
+
+运行 `npm run test:backup` 和 `npm run test:terminal` 可检查备份逻辑与终端界面。首次运行终端界面测试前执行 `npx playwright install chromium`；`test:terminal` 会启动本地 Vite 和 Chromium，使用模拟配置与 Tauri 事件检查界面、快捷键、断线恢复和窗口交接，不读取个人服务器配置。
+
+在 `src-tauri` 目录运行 `cargo test --locked --lib terminal::tests_loopback -- --ignored --skip openssh_`，可运行回环 SSH 测试并跳过两个 OpenSSH 测试。
+
+要验证普通 Bash 真实重连与超时、以及 tmux 原进程恢复，另备仅监听本机回环端口的临时 OpenSSH 服务，配置可用密码登录的普通用户 `terminal`、Bash 和 tmux。在当前终端设置环境变量 `KURUMI_TEST_SSH_PORT` 和 `KURUMI_TEST_SSH_PASSWORD`，随后在 `src-tauri` 运行 `cargo test --locked --lib openssh_ -- --ignored`。测试会在临时主机验证 Bash 重连/超时及 tmux 会话恢复，使用后请销毁测试环境。
 
 ### 交给同事打包
 
@@ -177,7 +201,7 @@ New-NetFirewallRule -Name sshd-lan -DisplayName 'OpenSSH Server (LAN only)' `
 1. 校验本地 `build-info` 产物存在且非空，产物超过 24 小时会警告（防发旧包）。
 2. 每个项目的产物压缩为 zip。Windows 组可经跳板机内网分发（不依赖 `D$`），也可用 SMB/`robocopy` 同步备机。
 3. 服务器端解压。Windows 按应用路径组织中转目录（如 `D:\code\sites\devlop\20260812-功能名\to\service\rest\bin`），Linux 按发布名和项目 ID 组织中转目录。
-4. 逐台备份当前应用目录，覆盖已上传的文件，健康检查通过后继续下一台。其他线上文件保留。
+4. 默认完整备份当前应用目录；也可选择仅备份与待发布产物相对路径相同的线上已有文件。后者回滚只恢复已备份文件，保留新增文件。覆盖已上传的文件，健康检查通过后继续下一台。其他线上文件保留。
 5. 任何一步失败立即停止；「发布历史」可按负载组查看、回滚（可只勾选其中若干项目）或删除记录。
 
 ## 安全说明

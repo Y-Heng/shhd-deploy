@@ -22,8 +22,19 @@ const helpDialogVisible = ref(false)
 const sshIdleMinutes = ref<number | undefined>(0)
 const sshSudoEnabled = ref(false)
 const isWindows = navigator.userAgent.includes('Windows')
-const customDesktopIcon = ref(false)
+const desktopIconStatusLabels = {
+  loading: '正在读取…',
+  default: '程序默认图标',
+  custom: '正在使用自定义图标',
+  conflict: '同名快捷方式冲突',
+  unavailable: '无法读取快捷方式'
+}
+const desktopIconStatus = ref<keyof typeof desktopIconStatusLabels>('loading')
+const desktopIconReadError = ref('')
 const savingDesktopIcon = ref(false)
+const canUpdateDesktopIcon = computed(() => !savingDesktopIcon.value && (
+  desktopIconStatus.value === 'default' || desktopIconStatus.value === 'custom'
+))
 const savingSshIdle = ref(false)
 const savingSshSudo = ref(false)
 const terminalShortcuts = ref({ ...getTerminalShortcuts() })
@@ -57,14 +68,21 @@ onMounted(async () => {
   configPath.value = await api.getConfigPath()
   logDirPath.value = await api.getLogDir()
   await reloadConfig()
-  if (isWindows) {
-    try {
-      customDesktopIcon.value = await api.hasCustomDesktopIcon()
-    } catch (error) {
-      ElMessage.error(`读取桌面图标失败：${error}`)
-    }
-  }
+  if (isWindows) await loadDesktopIconStatus()
 })
+
+/** 读取桌面图标并在设置卡片内显示冲突或读取失败的原因。 */
+async function loadDesktopIconStatus() {
+  desktopIconReadError.value = ''
+  try {
+    const status = await api.getDesktopIconStatus()
+    // 开发模式热更新期间，旧后端仍可能返回布尔值。
+    desktopIconStatus.value = typeof status === 'boolean' ? (status ? 'custom' : 'default') : status
+  } catch (error) {
+    desktopIconStatus.value = 'unavailable'
+    desktopIconReadError.value = String(error)
+  }
+}
 
 /** 旧配置可能没有 logging 字段 */
 function ensureLoggingConfig() {
@@ -126,7 +144,9 @@ async function updateSshSudo(value: boolean | string | number) {
   }
 }
 
+/** 根据 choose 选择新图标或恢复默认图标，失败后重新读取快捷方式状态。 */
 async function updateDesktopIcon(choose: boolean) {
+  if (!canUpdateDesktopIcon.value) return
   savingDesktopIcon.value = true
   try {
     const path = choose ? await openDialog({
@@ -136,10 +156,11 @@ async function updateDesktopIcon(choose: boolean) {
     }) : null
     if (choose && typeof path !== 'string') return
     await api.setDesktopIcon(typeof path === 'string' ? path : null)
-    customDesktopIcon.value = choose
+    desktopIconStatus.value = choose ? 'custom' : 'default'
     ElMessage.success(choose ? '桌面快捷方式图标已更新' : '已恢复程序默认图标')
   } catch (error) {
     ElMessage.error(`桌面图标更新失败：${error}`)
+    await loadDesktopIconStatus()
   } finally {
     savingDesktopIcon.value = false
   }
@@ -319,9 +340,9 @@ async function copyRecentLogs() {
           <span class="form-hint">分钟（0 表示不自动断开）</span>
         </el-form-item>
         <el-form-item>
-          <el-button class="ssh-save-button" type="primary" native-type="submit" :loading="savingSshIdle">保存 SSH 设置</el-button>
+          <el-button type="primary" native-type="submit" :loading="savingSshIdle">保存 SSH 设置</el-button>
         </el-form-item>
-        <div class="permission-description">空闲时限保存后立即生效；SSH 保活（协议心跳 / TCP 保活 / 活跃命令）改为按服务器配置，请在「服务器」编辑弹窗中设置。</div>
+        <div class="permission-description">空闲时限只对未开启保活的服务器生效。需要长时间在线时，在「服务器 → 编辑」中开启「SSH 保活」。</div>
       </el-form>
       <el-divider />
       <el-form label-width="130px">
@@ -351,10 +372,12 @@ async function copyRecentLogs() {
       <template #header><b>桌面图标</b></template>
       <el-form label-width="130px">
         <el-form-item label="快捷方式图标">
-          <span>{{ customDesktopIcon ? '正在使用自定义图标' : '程序默认图标' }}</span>
-          <el-button style="margin-left: 12px" :disabled="savingDesktopIcon" @click="updateDesktopIcon(true)">选择 ICO 文件</el-button>
-          <el-button v-if="customDesktopIcon" :disabled="savingDesktopIcon" @click="updateDesktopIcon(false)">恢复默认</el-button>
+          <span>{{ desktopIconStatusLabels[desktopIconStatus] }}</span>
+          <el-button style="margin-left: 12px" :disabled="!canUpdateDesktopIcon" @click="updateDesktopIcon(true)">选择 ICO 文件</el-button>
+          <el-button v-if="desktopIconStatus === 'custom'" :disabled="!canUpdateDesktopIcon" @click="updateDesktopIcon(false)">恢复默认</el-button>
         </el-form-item>
+        <div v-if="desktopIconStatus === 'conflict'" class="permission-description">桌面上的同名快捷方式指向另一份 KurumiDeploy 或其他程序，当前版本无法更改该图标。</div>
+        <div v-else-if="desktopIconReadError" class="permission-description">{{ desktopIconReadError }}</div>
         <div class="permission-description">应用到 Windows 桌面的 KurumiDeploy 快捷方式，图标文件保存在本机。</div>
       </el-form>
     </el-card>
@@ -501,15 +524,6 @@ async function copyRecentLogs() {
 }
 .logging-card {
   margin-bottom: 8px;
-}
-.ssh-save-button {
-  --el-button-text-color: #fff;
-  --el-button-bg-color: #14714a;
-  --el-button-border-color: #14714a;
-  --el-button-hover-bg-color: #197c51;
-  --el-button-hover-border-color: #197c51;
-  --el-button-active-bg-color: #12633f;
-  --el-button-active-border-color: #12633f;
 }
 .mcp-header {
   display: flex;

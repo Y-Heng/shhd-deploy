@@ -13,26 +13,9 @@ export interface AuthConfig {
   passphrase?: string | null;
 }
 
-/** 单台服务器的 SSH 保活设置（默认全部关闭） */
+/** 每台服务器只保留一个开关；协议心跳、链路探测及断线恢复由后端统一管理。 */
 export interface ServerKeepaliveConfig {
-  /** 总开关：关闭时不做任何保活 */
   enabled: boolean;
-  /** 发送 SSH 协议心跳（keepalive@openssh.com） */
-  sshProtocol: boolean;
-  /** SSH 协议心跳间隔（秒） */
-  sshIntervalSeconds: number;
-  /** 连续多少次心跳无响应判定断线 */
-  sshMaxMisses: number;
-  /** 开启系统 TCP 层保活（SO_KEEPALIVE） */
-  tcpEnabled: boolean;
-  /** TCP 保活空闲多久后开始探测（秒） */
-  tcpIdleSeconds: number;
-  /** 空闲时定时发送活跃命令 */
-  commandEnabled: boolean;
-  /** 活跃命令间隔（秒） */
-  commandIntervalSeconds: number;
-  /** 活跃命令内容（发送时自动补回车） */
-  command: string;
 }
 
 /** 一台可 SSH 的服务器（Windows 端口填 22，不是 RDP 3389） */
@@ -72,17 +55,25 @@ export interface TunnelConfig {
   group?: string | null;
 }
 
-/** 终端输出事件：data 为 base64 原始字节 */
-export interface TermDataPayload {
+/** 逻辑标签的真实连接状态，由后台在初次连接和每次恢复时推送。 */
+export interface TerminalStatus {
   sessionId: string;
-  sequence: number;
-  data: string;
+  /** 每次连接独立编号，避免旧的输入、文件传输和异步回调进入新 shell。 */
+  generation: number;
+  phase: "connecting" | "connected" | "recovering" | "idle" | "closed";
+  keepalive: boolean;
+  /** 仅通过快速连接面板显式创建的 tmux 标签提供远端会话名。 */
+  tmuxName?: string | null;
+  attempt: number;
+  reason: string;
 }
 
-/** 终端会话关闭事件 */
-export interface TermClosedPayload {
+/** 终端输出事件，序号在同一逻辑会话中递增，data 是原始字节的 base64。 */
+export interface TermDataPayload {
   sessionId: string;
-  idleTimeout: boolean;
+  generation: number;
+  sequence: number;
+  data: string;
 }
 
 /** 后端负载组里的一个项目（本地产物目录 ↔ 服务器应用目录） */
@@ -137,6 +128,9 @@ export type CopyMode = "smb" | "upload";
 
 /** full=上传并替换；stage=仅上传中转；replace=从中转替换 */
 export type DeployMode = "full" | "stage" | "replace";
+
+/** 部署前备份范围：full 备份完整目标目录，overwritten 只备份本次要覆盖的文件。 */
+export type BackupMode = "full" | "overwritten";
 
 /** 一组同系统的后端服务器：滚动发布、中转目录、备机同步方式 */
 export interface BackendGroup {
@@ -286,6 +280,8 @@ export interface ReleaseRecord {
   serverIds: string[];
   createdAt: string;
   status: string;
+  /** 本次部署使用的备份范围；旧历史记录可能没有该字段。 */
+  backupMode?: BackupMode;
   /** 已从该次发布回滚过的项目 id（部分回滚时累计） */
   rolledBackProjectIds?: string[];
 }
@@ -302,6 +298,8 @@ export interface FrontendReleaseRecord {
   serverIds?: string[];
   /** 有值表示这次发布做了线上快照，可回滚 */
   backupSuffix?: string | null;
+  /** 本次部署使用的备份范围；旧历史记录可能没有该字段。 */
+  backupMode?: BackupMode;
   status: string;
   message: string;
 }

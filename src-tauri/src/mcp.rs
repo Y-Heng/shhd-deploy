@@ -3,6 +3,7 @@
 
 use crate::config::{AppConfig, McpPermission};
 use crate::deploy_backend::{self, BackendDeployRequest, DeployMode};
+use crate::deploy_backup::BackupMode;
 use crate::deploy_frontend::FrontendDeployOptions;
 use crate::AppState;
 use axum::extract::State;
@@ -241,7 +242,8 @@ fn tool_definitions(permission: McpPermission) -> Vec<Value> {
                     "groupId": { "type": "string", "description": "负载组 id（list_config 获取）" },
                     "projectIds": { "type": "array", "items": { "type": "string" }, "description": "项目 id 列表，缺省为组内全部项目" },
                     "releaseName": { "type": "string", "description": "发布名称，格式 yyyyMMdd-功能名，如 20260812-优惠券功能；replace 模式填已中转的发布名" },
-                    "mode": { "type": "string", "enum": ["full", "stage", "replace"], "default": "stage" }
+                    "mode": { "type": "string", "enum": ["full", "stage", "replace"], "default": "stage" },
+                    "backupMode": { "type": "string", "enum": ["full", "overwritten"], "default": "full", "description": "替换前备份范围：full 全量，overwritten 仅备份产物会覆盖的已有文件。仅上传到中转时不备份。" }
                 },
                 "required": ["groupId", "releaseName"]
             },
@@ -255,7 +257,8 @@ fn tool_definitions(permission: McpPermission) -> Vec<Value> {
                 "properties": {
                     "targetIds": { "type": "array", "items": { "type": "string" }, "description": "前端目标 id 列表（list_config 获取）" },
                     "mode": { "type": "string", "enum": ["full", "stage", "replace"], "default": "stage" },
-                    "backupSibling": { "type": "boolean", "description": "替换前备份线上目录，供回滚", "default": true }
+                    "backupSibling": { "type": "boolean", "description": "替换前备份线上目录，供回滚", "default": true },
+                    "backupMode": { "type": "string", "enum": ["full", "overwritten"], "default": "full", "description": "启用备份时的备份范围：full 全量，overwritten 仅备份产物会覆盖的已有文件。部分备份回滚只恢复备份中的文件。" }
                 },
                 "required": ["targetIds"]
             },
@@ -283,7 +286,7 @@ fn tool_definitions(permission: McpPermission) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "frontend_rollback",
-            "description": "回滚一次前端发布：把线上静态目录恢复为该次发布前的快照。releaseId 从 list_frontend_releases 获取（仅 success 且带 backupSuffix 可回滚）。返回 taskId，请用 get_task_status 轮询。",
+            "description": "回滚一次前端发布：按该次发布的备份范围恢复线上文件。仅覆盖文件备份只恢复已备份文件，保留发布新增文件，已清理的多余文件无法恢复。releaseId 从 list_frontend_releases 获取（仅 success 且带 backupSuffix 可回滚）。返回 taskId，请用 get_task_status 轮询。",
             "inputSchema": {
                 "type": "object",
                 "properties": { "releaseId": { "type": "string", "description": "list_frontend_releases 返回的发布 ID" } },
@@ -349,6 +352,16 @@ fn is_allowed(allowlist: &Option<Vec<String>>, id: &str) -> bool {
     }
 }
 
+/// 解析部署备份范围，缺省时保留全量备份，拒绝无效的枚举值。
+fn parse_backup_mode(arguments: &Value) -> Result<BackupMode, String> {
+    arguments
+        .get("backupMode")
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()
+        .map(|value| value.unwrap_or_default())
+        .map_err(|_| "backupMode 参数无效，可选 full/overwritten".to_string())
+}
+
 /// 按工具名执行，并再次校验权限与白名单（tools/list 只是展示，真正拦截在这里）
 async fn call_tool(app: &AppHandle, tool_name: &str, arguments: Value) -> Result<String, String> {
     let (config, permission) = {
@@ -374,6 +387,7 @@ async fn call_tool(app: &AppHandle, tool_name: &str, arguments: Value) -> Result
                         "projectIds": record.project_ids,
                         "createdAt": record.created_at,
                         "status": record.status,
+                        "backupMode": record.backup_mode,
                     })
                 })
                 .collect();
@@ -394,6 +408,7 @@ async fn call_tool(app: &AppHandle, tool_name: &str, arguments: Value) -> Result
                         "targetNames": record.target_names,
                         "status": record.status,
                         "backupSuffix": record.backup_suffix,
+                        "backupMode": record.backup_mode,
                         "message": record.message,
                     })
                 })
@@ -498,6 +513,7 @@ async fn call_tool(app: &AppHandle, tool_name: &str, arguments: Value) -> Result
                 release_name,
                 copy_mode: None,
                 mode,
+                backup_mode: parse_backup_mode(&arguments)?,
                 preview_paths: Default::default(),
                 newer_than: Some(chrono::Local::now().format("%Y-%m-%d").to_string()),
             };
@@ -540,6 +556,7 @@ async fn call_tool(app: &AppHandle, tool_name: &str, arguments: Value) -> Result
             let options = FrontendDeployOptions {
                 mode,
                 backup_sibling,
+                backup_mode: parse_backup_mode(&arguments)?,
             };
             let task_id = crate::launch_frontend_deploy(app, target_ids, options).await;
             Ok(format!(

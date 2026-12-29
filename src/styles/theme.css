@@ -5,24 +5,29 @@
   --app-panel-2: #f3f5f9;
   --app-border: #d5dbe6;
   --app-text: #1e2530;
-  --app-muted: #667085;
-  --app-accent: #1b8f5f;
-  --app-accent-dim: rgba(27, 143, 95, 0.12);
+  --app-muted: #5d687b;
+  --app-accent: #11734e;
+  --app-accent-dim: #e3f3eb;
+  --app-action-fg: #ffffff;
+  --app-action-hover: #0d6443;
+  --app-action-active: #095437;
+  --app-danger: #b82f42;
+  --app-warning: #925600;
   --app-radius: 8px;
   --app-radius-lg: 10px;
   --app-shadow: 0 10px 28px rgba(28, 36, 48, 0.12);
 
-  --el-color-primary: #1b8f5f;
-  --el-color-primary-light-3: #59b08b;
-  --el-color-primary-light-5: #8dc8ad;
-  --el-color-primary-light-7: #c1e0d0;
-  --el-color-primary-light-8: #d5ebe0;
-  --el-color-primary-light-9: #eaf5f0;
-  --el-color-primary-dark-2: #16724c;
+  --el-color-primary: var(--app-accent);
+  --el-color-primary-light-3: #38886a;
+  --el-color-primary-light-5: #81b49f;
+  --el-color-primary-light-7: #b4d8c9;
+  --el-color-primary-light-8: #d0e9de;
+  --el-color-primary-light-9: var(--app-accent-dim);
+  --el-color-primary-dark-2: var(--app-action-active);
 
   --el-menu-bg-color: #ffffff;
   --el-menu-hover-bg-color: #f3f5f9;
-  --el-menu-active-color: #1b8f5f;
+  --el-menu-active-color: var(--app-accent);
   --el-menu-text-color: #667085;
   --el-menu-hover-text-color: #1e2530;
   --el-menu-border-color: #d5dbe6;
@@ -40,18 +45,24 @@ html.dark {
   --app-panel-2: #1a2130;
   --app-border: #2a3344;
   --app-text: #d7dde8;
-  --app-muted: #8b95a8;
-  --app-accent: #3dd68c;
-  --app-accent-dim: rgba(61, 214, 140, 0.15);
+  --app-muted: #a3afc2;
+  --app-accent: #52d89c;
+  --app-accent-dim: #1c3934;
+  --app-action-fg: #0b251c;
+  --app-action-hover: #77e5b3;
+  --app-action-active: #39bd84;
+  --app-danger: #ff8a98;
+  --app-warning: #f4bd70;
   --app-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
 
-  --el-color-primary: #3dd68c;
-  --el-color-primary-light-3: #6ae0a8;
-  --el-color-primary-light-5: #8ee7bc;
-  --el-color-primary-light-7: #b3efd0;
-  --el-color-primary-light-8: #c6f3dc;
-  --el-color-primary-light-9: #daf7e8;
-  --el-color-primary-dark-2: #31ab70;
+  /* 深色下的浅阶用于背景和描边，不能混入白色造成按钮、选中项发白。 */
+  --el-color-primary: var(--app-accent);
+  --el-color-primary-light-3: #44b986;
+  --el-color-primary-light-5: #38886a;
+  --el-color-primary-light-7: #2d6352;
+  --el-color-primary-light-8: #234d43;
+  --el-color-primary-light-9: var(--app-accent-dim);
+  --el-color-primary-dark-2: var(--app-action-active);
 
   --el-bg-color: #151a22;
   --el-bg-color-page: #0f1218;
@@ -88,7 +99,7 @@ html.dark {
 
   --el-menu-bg-color: #151a22;
   --el-menu-hover-bg-color: #1a2130;
-  --el-menu-active-color: #3dd68c;
+  --el-menu-active-color: var(--app-accent);
   --el-menu-text-color: #8b95a8;
   --el-menu-hover-text-color: #d7dde8;
   --el-menu-border-color: #2a3344;
@@ -226,8 +237,10 @@ body,
 }
 
 .el-dialog__headerbtn {
-  top: 18px;
-  right: 16px;
+  top: 10px;
+  right: 8px;
+  width: 40px;
+  height: 40px;
 }
 
 .el-dialog__title {
@@ -305,8 +318,130 @@ body,
   border-radius: var(--app-radius);
 }
 
+/* 主要操作、辅助操作与危险操作共用一套交互色，保留组件自身的尺寸和加载状态。 */
+button {
+  font-family: inherit;
+}
+
 .el-button {
   border-radius: var(--app-radius);
+}
+
+.el-button:not(.el-button--primary, .el-button--success, .el-button--danger, .el-button--warning, .el-button--info) {
+  --el-button-hover-bg-color: var(--app-accent-dim);
+  --el-button-hover-border-color: var(--el-color-primary-light-5);
+  --el-button-hover-text-color: var(--app-accent);
+}
+
+.el-button--primary:not(.is-text, .is-link, .is-plain) {
+  --el-button-bg-color: var(--app-accent);
+  --el-button-border-color: var(--app-accent);
+  --el-button-text-color: var(--app-action-fg);
+  --el-button-hover-bg-color: var(--app-action-hover);
+  --el-button-hover-border-color: var(--app-action-hover);
+  --el-button-hover-text-color: var(--app-action-fg);
+  --el-button-active-bg-color: var(--app-action-active);
+  --el-button-active-border-color: var(--app-action-active);
+  --el-button-active-text-color: var(--app-action-fg);
+  --el-button-disabled-text-color: var(--app-action-fg);
+}
+
+.el-button--primary.is-plain,
+.el-button--success.is-plain {
+  --el-button-bg-color: var(--app-accent-dim);
+  --el-button-border-color: var(--el-color-primary-light-5);
+  --el-button-text-color: var(--app-accent);
+  --el-button-hover-text-color: var(--app-action-fg);
+  --el-button-hover-bg-color: var(--app-accent);
+  --el-button-hover-border-color: var(--app-accent);
+  --el-button-active-text-color: var(--app-action-fg);
+  --el-button-active-bg-color: var(--app-action-active);
+  --el-button-active-border-color: var(--app-action-active);
+}
+
+/* 深色下的实心主按钮使用深色前景，选中的单选按钮也保持相同对比度。 */
+.el-radio-button {
+  --el-radio-button-checked-text-color: var(--app-action-fg);
+}
+
+/* 启停、回滚、删除与终止上传沿用同一套语义色，深色背景下也能读清文字。 */
+.el-button--danger { --action-tone: var(--app-danger); }
+.el-button--warning { --action-tone: var(--app-warning); }
+
+:is(.el-button--danger, .el-button--warning).is-plain {
+  --el-button-text-color: var(--action-tone);
+  --el-button-bg-color: color-mix(in srgb, var(--action-tone) 8%, var(--app-panel));
+  --el-button-border-color: color-mix(in srgb, var(--action-tone) 42%, var(--app-panel));
+  --el-button-hover-text-color: var(--app-action-fg);
+  --el-button-hover-bg-color: var(--action-tone);
+  --el-button-hover-border-color: var(--action-tone);
+  --el-button-active-text-color: var(--app-action-fg);
+  --el-button-active-bg-color: var(--action-tone);
+  --el-button-active-border-color: var(--action-tone);
+}
+
+.el-button--danger:not(.is-plain, .is-link, .is-text) {
+  --el-button-bg-color: var(--app-danger);
+  --el-button-border-color: var(--app-danger);
+  --el-button-text-color: var(--app-action-fg);
+  --el-button-hover-bg-color: color-mix(in srgb, var(--app-danger) 90%, var(--app-text));
+  --el-button-hover-border-color: var(--el-button-hover-bg-color);
+  --el-button-hover-text-color: var(--app-action-fg);
+  --el-button-active-bg-color: color-mix(in srgb, var(--app-danger) 78%, var(--app-text));
+  --el-button-active-border-color: var(--el-button-active-bg-color);
+  --el-button-active-text-color: var(--app-action-fg);
+}
+
+button:focus-visible,
+[role="button"]:focus-visible {
+  outline: 2px solid var(--app-accent);
+  outline-offset: 2px;
+}
+
+/* 主窗口、独立窗口和查找栏的紧凑工具按钮共用状态与点击区域。 */
+.term-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 5px;
+  min-width: 30px;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--app-border);
+  border-radius: var(--el-border-radius-small);
+  background: var(--app-panel);
+  color: var(--app-text);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.term-tool.icon-only {
+  padding: 0;
+}
+
+.term-tool:hover:enabled,
+.term-tool[aria-pressed="true"] {
+  border-color: var(--el-color-primary-light-5);
+  background: var(--app-accent-dim);
+  color: var(--app-accent);
+}
+
+.term-tool:active:enabled {
+  border-color: var(--app-accent);
+}
+
+.term-tool:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-tab, .session-loading, .term-tool, .el-button, .el-switch__core {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 
 .el-tag {
@@ -321,8 +456,8 @@ body,
   border-color: var(--app-border);
 }
 
-html.dark .el-radio-button__inner,
-html.dark .el-checkbox-button__inner {
+html.dark .el-radio-button:not(.is-active) .el-radio-button__inner,
+html.dark .el-checkbox-button:not(.is-checked) .el-checkbox-button__inner {
   background: var(--app-bg);
 }
 

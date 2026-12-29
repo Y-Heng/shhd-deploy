@@ -225,11 +225,11 @@ export const sftpTransfer: DeployTask & {
   fromPath: typeof fromPath;
   toPath: typeof toPath;
   route: typeof route;
+  detail: typeof detail;
   begin: typeof begin;
   setCurrentFile: typeof setCurrentFile;
   finish: typeof finish;
   ensureReady: typeof setupListeners;
-  dispose: typeof dispose;
 } = {
   title: "SFTP 上传",
   pageKey: "terminal",

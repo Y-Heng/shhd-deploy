@@ -153,8 +153,10 @@ function configureUpload(run: Active) {
   };
 }
 
-export function createZmodemSession({ sessionId, terminal, onProgress }: {
+/** 为当前 SSH 连接创建独立的传输控制器，重连时必须销毁，避免重放旧数据。 */
+export function createZmodemSession({ sessionId, generation, terminal, onProgress }: {
   sessionId: string;
+  generation: number;
   terminal: Terminal;
   onProgress: (progress: ZmodemProgress | null) => void;
 }): ZmodemSessionController {
@@ -168,8 +170,9 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
   const closeFile = (file: Resource) => file.close().catch(console.error);
 
   const closeOnCancelTimeout = () => window.setTimeout(() => {
-    message('远端未完成传输收尾，正在关闭 SSH 会话，请重新连接');
-    void api.terminalClose(sessionId).catch(console.error);
+    if (disposed) return;
+    message('远端未完成传输收尾，本次传输已中断');
+    void api.terminalCloseGeneration(sessionId, generation).catch(console.error);
   }, CANCEL_TIMEOUT);
 
   function update(run: Active, patch: Partial<ZmodemProgress>, immediate = true) {
@@ -211,7 +214,7 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
       run.sending = run.sending.then(async () => {
         for (const packet of packets) {
           if (run.stop.signal.aborted) break;
-          await api.terminalWriteRaw(sessionId, packet);
+          await api.terminalWriteRaw(sessionId, generation, packet);
         }
       });
       void run.sending.catch((error) => finish(run, `传输失败：${String(error)}`, true));
@@ -239,7 +242,7 @@ export function createZmodemSession({ sessionId, terminal, onProgress }: {
       run.output.length = 0;
       run.session.set_sender(() => {
         // Send CAN after any write already in flight, not after the remaining file data.
-        const sendCancel = () => api.terminalWriteRaw(sessionId, CANCEL_SEQUENCE);
+        const sendCancel = () => disposed ? undefined : api.terminalWriteRaw(sessionId, generation, CANCEL_SEQUENCE);
         void run.sending.then(sendCancel, sendCancel).catch(console.error);
       });
       run.session.abort();

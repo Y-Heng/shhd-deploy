@@ -8,6 +8,7 @@ import { backendDeployTask } from "../composables/useTask";
 import TaskLogPanel from "../components/TaskLogPanel.vue";
 import type {
   AppConfig,
+  BackupMode,
   BackendGroup,
   BackendProject,
   CopyMode,
@@ -43,6 +44,8 @@ const selectedProjectIds = ref<string[]>([]);
 const featureName = ref("");
 const copyMode = ref<CopyMode>("upload");
 const deployMode = ref<DeployMode>("full");
+// 控制后端部署备份范围，默认沿用完整备份行为。
+const backupMode = ref<BackupMode>("full");
 const stagedReleaseName = ref("");
 const deployNewerThan = ref<string | null>(todayIso());
 const ignoreRuleDraft = ref("");
@@ -248,10 +251,13 @@ async function startDeploy() {
       : deployMode.value !== "replace"
         ? "\n文件范围：不按修改时间过滤"
         : "";
+  const backupText = deployMode.value === "stage" ? "" : backupMode.value === "overwritten"
+    ? "\n仅备份要覆盖的文件，回滚时会保留本次新增文件。"
+    : "\n完整备份";
   await ElMessageBox.confirm(
     `方式：${modeLabel}\n发布名称：${releaseName.value}\n项目：${projectNames}\n服务器（按顺序滚动）：${groupServerNames(
       selectedGroup.value
-    )}${dateFilterText}\n\n确认执行？`,
+    )}${dateFilterText}${backupText}\n\n确认执行？`,
     "部署确认",
     { type: "warning", confirmButtonText: "执行" }
   );
@@ -262,6 +268,7 @@ async function startDeploy() {
       releaseName: releaseName.value,
       copyMode: isLinuxGroup.value ? "upload" : copyMode.value,
       mode: deployMode.value,
+      backupMode: backupMode.value,
       previewPaths: Object.keys(previewPaths.value).length > 0 ? previewPaths.value : undefined,
       newerThan: deployMode.value === "replace" ? undefined : deployNewerThan.value || "",
     });
@@ -271,22 +278,26 @@ async function startDeploy() {
   }
 }
 
-// 从历史记录直接执行替换
-async function replaceStaged(record: ReleaseRecord) {
+/** 打开指定中转记录的替换确认弹窗，每次重新选择时默认完整备份。 */
+function replaceStaged(record: ReleaseRecord) {
   if (task.running.value) return;
-  await ElMessageBox.confirm(
-    `将把「${record.releaseName}」的中转内容替换到 ${record.groupName} 线上目录：\n${record.projectIds.join(
-      "、"
-    )}\n\n确认执行替换？`,
-    "替换确认",
-    { type: "warning", confirmButtonText: "执行替换" }
-  );
+  stagedReplaceRecord.value = record;
+  stagedReplaceBackupMode.value = "full";
+  stagedReplaceDialogVisible.value = true;
+}
+
+/** 确认历史中转发布的替换，并按弹窗选择的范围发起部署任务。 */
+async function confirmReplaceStaged() {
+  const record = stagedReplaceRecord.value;
+  if (!record || task.running.value) return;
+  stagedReplaceDialogVisible.value = false;
   try {
     const taskId = await api.startBackendDeploy({
       groupId: record.groupId,
       projectIds: record.projectIds,
       releaseName: record.releaseName,
       mode: "replace",
+      backupMode: stagedReplaceBackupMode.value,
     });
     activeTab.value = "deploy";
     await task.attach(taskId);
@@ -355,6 +366,9 @@ const previewVisible = ref(false);
 const rollbackDialogVisible = ref(false);
 const rollbackRecord = ref<ReleaseRecord | null>(null);
 const rollbackSelectedIds = ref<string[]>([]);
+const stagedReplaceDialogVisible = ref(false);
+const stagedReplaceRecord = ref<ReleaseRecord | null>(null);
+const stagedReplaceBackupMode = ref<BackupMode>("full");
 
 async function refreshReleases() {
   releases.value = await api.getReleases();
@@ -1015,6 +1029,13 @@ async function removeProject(project: BackendProject) {
             </div>
           </el-form-item>
 
+          <el-form-item v-if="deployMode !== 'stage'" label="备份范围">
+            <el-radio-group v-model="backupMode">
+              <el-radio value="full">完整备份</el-radio>
+              <el-radio value="overwritten">仅备份要覆盖的文件</el-radio>
+            </el-radio-group>
+          </el-form-item>
+
           <el-form-item>
             <el-button
               v-if="deployMode !== 'replace'"
@@ -1215,9 +1236,31 @@ async function removeProject(project: BackendProject) {
       </el-tab-pane>
     </el-tabs>
 
+    <el-dialog v-model="stagedReplaceDialogVisible" title="确认中转发布替换" width="560px">
+      <p v-if="stagedReplaceRecord" class="form-hint" style="margin-left: 0; margin-bottom: 12px">
+        将把「{{ stagedReplaceRecord.releaseName }}」的中转内容替换到 {{ stagedReplaceRecord.groupName }} 线上目录。
+        <br />本次替换的项目包括 {{ releaseProjectLabels(stagedReplaceRecord) }}。
+      </p>
+      <el-form-item label="备份范围">
+        <el-radio-group v-model="stagedReplaceBackupMode">
+          <el-radio value="full">完整备份</el-radio>
+          <el-radio value="overwritten">仅备份要覆盖的文件</el-radio>
+        </el-radio-group>
+      </el-form-item>
+      <template #footer>
+        <el-button @click="stagedReplaceDialogVisible = false">取消</el-button>
+        <el-button type="primary" :disabled="task.running.value" @click="confirmReplaceStaged">
+          执行替换
+        </el-button>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="rollbackDialogVisible" title="选择要回滚的项目" width="560px">
       <p v-if="rollbackRecord" class="form-hint" style="margin-left: 0; margin-bottom: 12px">
         将把「{{ rollbackRecord.groupName }}」中勾选的项目恢复到「{{ rollbackRecord.releaseName }}」发布前的备份，可只选其中若干个。
+        <template v-if="rollbackRecord.backupMode === 'overwritten'">
+          回滚只恢复已备份文件，本次发布新增的文件会保留。
+        </template>
       </p>
       <div style="margin-bottom: 10px">
         <el-button size="small" @click="selectRollbackProjects('all')">全选</el-button>
@@ -1418,7 +1461,7 @@ async function removeProject(project: BackendProject) {
             </div>
             <div class="pack-tree-wrap">
               <el-tree
-                :ref="(element) => bindPreviewTree(item.projectId, element)"
+                :ref="(element: unknown) => bindPreviewTree(item.projectId, element)"
                 :data="item.tree"
                 show-checkbox
                 node-key="path"

@@ -1,13 +1,26 @@
 //! Windows 桌面快捷方式图标，偏好由快捷方式本身保存。
 
+/// 当前程序对同名桌面快捷方式图标的读取结果。
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DesktopIconStatus {
+    /// 尚无快捷方式，或已有快捷方式使用程序默认图标。
+    Default,
+    /// 当前程序的快捷方式使用另一份图标文件。
+    Custom,
+    /// 同名快捷方式未指向当前运行的程序文件。
+    Conflict,
+}
+
+/// 读取当前应用的桌面图标状态。快捷方式属于其他程序文件时返回冲突状态。
 #[tauri::command]
-pub async fn has_custom_desktop_icon(app: tauri::AppHandle) -> Result<bool, String> {
+pub async fn has_custom_desktop_icon(app: tauri::AppHandle) -> Result<DesktopIconStatus, String> {
     #[cfg(windows)]
     return windows_shortcut::status(app.package_info().name.clone()).await;
     #[cfg(not(windows))]
     {
         let _ = app;
-        Ok(false)
+        Ok(DesktopIconStatus::Default)
     }
 }
 
@@ -24,6 +37,7 @@ pub async fn set_desktop_icon(app: tauri::AppHandle, path: Option<String>) -> Re
 
 #[cfg(windows)]
 mod windows_shortcut {
+    use super::DesktopIconStatus;
     use anyhow::{bail, Context, Result};
     use std::ffi::OsString;
     use std::fs::{self, File};
@@ -76,22 +90,23 @@ mod windows_shortcut {
         Ok(desktop.join(format!("{app_name}.lnk")))
     }
 
-    fn open_link(path: &Path, exe: &Path) -> Result<(IShellLinkW, IPersistFile, bool)> {
+    /// 打开指定的快捷方式。文件尚不存在时，返回可用于创建的空快捷方式对象。
+    fn open_link(path: &Path) -> Result<(IShellLinkW, IPersistFile, bool)> {
         let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)? };
         let file: IPersistFile = link.cast()?;
         let exists = path.try_exists()?;
         if exists {
-            let mut target = [0; 1024];
-            unsafe {
-                file.Load(PCWSTR(wide(path).as_ptr()), STGM_READ)?;
-                link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
-            }
-            let target = from_wide(&target);
-            if target != exe && target.canonicalize().ok() != Some(exe.canonicalize()?) {
-                bail!("桌面同名快捷方式指向其他程序，请先检查该快捷方式");
-            }
+            unsafe { file.Load(PCWSTR(wide(path).as_ptr()), STGM_READ)? };
         }
         Ok((link, file, exists))
+    }
+
+    /// 读取快捷方式目标，并核对它是否指向当前运行的可执行文件 `exe`。
+    fn targets_current_exe(link: &IShellLinkW, exe: &Path) -> Result<bool> {
+        let mut target = [0; 1024];
+        unsafe { link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)? };
+        let target = from_wide(&target);
+        Ok(target == exe || target.canonicalize().ok() == Some(exe.canonicalize()?))
     }
 
     fn icon_location(link: &IShellLinkW) -> Result<PathBuf> {
@@ -126,19 +141,31 @@ mod windows_shortcut {
         Ok(icon)
     }
 
-    fn has_custom_icon(path: &Path, exe: &Path) -> Result<bool> {
-        if !path.try_exists()? {
-            return Ok(false);
-        }
+    /// 只读检查桌面快捷方式。只有确认目标为 `exe` 后才读取图标位置。
+    fn read_icon_status(path: &Path, exe: &Path) -> Result<DesktopIconStatus> {
         let _apartment = ComApartment::init()?;
-        let (link, _, _) = open_link(path, exe)?;
+        let (link, _, exists) = open_link(path)?;
+        if !exists {
+            return Ok(DesktopIconStatus::Default);
+        }
+        if !targets_current_exe(&link, exe)? {
+            return Ok(DesktopIconStatus::Conflict);
+        }
         let current = icon_location(&link)?;
-        Ok(!current.as_os_str().is_empty() && current != exe)
+        if current.as_os_str().is_empty() || current == exe {
+            Ok(DesktopIconStatus::Default)
+        } else {
+            Ok(DesktopIconStatus::Custom)
+        }
     }
 
+    /// 设置或重置桌面快捷方式图标。处理图标文件前先确认快捷方式目标是 `exe`。
     fn update_icon(path: &Path, exe: &Path, dir: &Path, source: Option<&Path>) -> Result<()> {
         let _apartment = ComApartment::init()?;
-        let (link, file, exists) = open_link(path, exe)?;
+        let (link, file, exists) = open_link(path)?;
+        if exists && !targets_current_exe(&link, exe)? {
+            bail!("桌面同名快捷方式指向其他程序或另一份 KurumiDeploy，请先检查该快捷方式");
+        }
         let previous = if exists { icon_location(&link)? } else { PathBuf::new() };
         let mut custom = source.map(|source| copy_icon(source, dir)).transpose()?;
         let icon = custom.as_deref().unwrap_or(exe);
@@ -167,8 +194,9 @@ mod windows_shortcut {
         Ok(())
     }
 
-    pub(super) async fn status(app_name: String) -> Result<bool, String> {
-        run(move || has_custom_icon(&shortcut_path(&app_name)?, &std::env::current_exe()?)).await
+    /// 在后台读取 `app_name` 对应的桌面快捷方式图标状态。
+    pub(super) async fn status(app_name: String) -> Result<DesktopIconStatus, String> {
+        run(move || read_icon_status(&shortcut_path(&app_name)?, &std::env::current_exe()?)).await
     }
 
     pub(super) async fn update(app_name: String, source: Option<String>) -> Result<(), String> {
@@ -197,6 +225,28 @@ mod windows_shortcut {
     mod tests {
         use super::*;
 
+        /// 使用临时目录模拟开发版与安装版共存，验证同名快捷方式可读且写入受保护。
+        #[test]
+        fn foreign_shortcut_reports_conflict_and_blocks_changes() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let shortcut = temp.path().join("KurumiDeploy.lnk");
+            let icon_dir = temp.path().join("icons");
+            let selected = temp.path().join("图标测试.ico");
+            let exe = std::env::current_exe()?;
+            let other_exe = temp.path().join(exe.file_name().context("缺少程序文件名")?);
+            fs::write(&other_exe, b"another executable")?;
+            fs::write(&selected, include_bytes!("../icons/icon.ico"))?;
+            update_icon(&shortcut, &other_exe, &icon_dir, None)?;
+            let original = fs::read(&shortcut)?;
+
+            assert_eq!(read_icon_status(&shortcut, &exe)?, DesktopIconStatus::Conflict);
+            assert!(update_icon(&shortcut, &exe, &icon_dir, Some(&selected)).is_err());
+            assert!(update_icon(&shortcut, &exe, &icon_dir, None).is_err());
+            assert_eq!(fs::read(&shortcut)?, original);
+            assert!(!icon_dir.exists());
+            Ok(())
+        }
+
         #[test]
         fn shortcut_icon_survives_source_removal_and_resets() -> Result<()> {
             let temp = tempfile::tempdir()?;
@@ -205,12 +255,12 @@ mod windows_shortcut {
             let selected = temp.path().join("图标测试.ico");
             let exe = std::env::current_exe()?;
             fs::write(&selected, include_bytes!("../icons/icon.ico"))?;
-            assert!(!has_custom_icon(&shortcut, &exe)?);
+            assert_eq!(read_icon_status(&shortcut, &exe)?, DesktopIconStatus::Default);
             update_icon(&shortcut, &exe, &icon_dir, Some(&selected))?;
             fs::remove_file(&selected)?;
-            assert!(has_custom_icon(&shortcut, &exe)?);
+            assert_eq!(read_icon_status(&shortcut, &exe)?, DesktopIconStatus::Custom);
             let _apartment = ComApartment::init()?;
-            let (link, _, _) = open_link(&shortcut, &exe)?;
+            let (link, _, _) = open_link(&shortcut)?;
             let copied = icon_location(&link)?;
             assert_eq!(copied.parent(), Some(icon_dir.as_path()));
             assert!(copied.is_file());
@@ -218,9 +268,9 @@ mod windows_shortcut {
 
             fs::write(&selected, b"invalid icon")?;
             assert!(update_icon(&shortcut, &exe, &icon_dir, Some(&selected)).is_err());
-            assert!(has_custom_icon(&shortcut, &exe)?);
+            assert_eq!(read_icon_status(&shortcut, &exe)?, DesktopIconStatus::Custom);
             update_icon(&shortcut, &exe, &icon_dir, None)?;
-            assert!(!has_custom_icon(&shortcut, &exe)?);
+            assert_eq!(read_icon_status(&shortcut, &exe)?, DesktopIconStatus::Default);
             assert!(!copied.exists());
             Ok(())
         }

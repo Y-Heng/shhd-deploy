@@ -2,7 +2,7 @@
 /** 服务器列表：分组、连通测试、一键远程桌面、拖拽排序 */
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { ArrowRight, Folder } from "@element-plus/icons-vue";
+import { ArrowRight, Folder, Search, Connection } from "@element-plus/icons-vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api } from "../api";
 import {
@@ -31,7 +31,8 @@ const dialogTesting = ref(false);
 const rdpLoadingId = ref("");
 const dialogVisible = ref(false);
 const isNewServer = ref(false);
-const hoveredServerId = ref("");
+const serverSearch = ref("");
+const saving = ref(false);
 const expandedGroups = ref<Set<string>>(new Set());
 const renamingGroup = ref("");
 const renameDraft = ref("");
@@ -54,22 +55,8 @@ const rdpPresets = [
   { value: "default", label: "系统默认" },
 ];
 
-/** 该服务器的 SSH 保活默认值：总开关默认关闭，与后端 ServerKeepalive::default 一致 */
-function defaultKeepalive(): ServerKeepaliveConfig {
-  return {
-    enabled: false,
-    sshProtocol: true,
-    sshIntervalSeconds: 30,
-    sshMaxMisses: 3,
-    tcpEnabled: true,
-    tcpIdleSeconds: 60,
-    commandEnabled: false,
-    commandIntervalSeconds: 60,
-    command: "",
-  };
-}
-
-const editForm = reactive<ServerConfig>({
+/** 表单始终持有独立的保活对象，取消编辑不会改变已保存的服务器。 */
+const editForm = reactive<ServerConfig & { keepalive: ServerKeepaliveConfig }>({
   id: "",
   name: "",
   os: "linux",
@@ -82,12 +69,15 @@ const editForm = reactive<ServerConfig>({
   rdpPreset: "1080p",
   sftpRemoteShortcuts: [],
   sftpLocalShortcuts: [],
-  keepalive: defaultKeepalive(),
+  keepalive: { enabled: false },
 });
 
 const groupedServers = computed(() => {
   const groups = new Map<string, ServerConfig[]>();
+  const words = serverSearch.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
   for (const server of config.value?.servers ?? []) {
+    const fields = [server.name, server.group || "未分组", server.host, server.port, server.username].join(" ").toLowerCase();
+    if (!words.every((word) => fields.includes(word))) continue;
     const groupName = server.group || "未分组";
     if (!groups.has(groupName)) groups.set(groupName, []);
     groups.get(groupName)!.push(server);
@@ -173,7 +163,7 @@ function toggleGroup(groupName: string) {
 }
 
 function isGroupExpanded(groupName: string) {
-  return expandedGroups.value.has(groupName);
+  return Boolean(serverSearch.value.trim()) || expandedGroups.value.has(groupName);
 }
 
 const renameInputRef = ref<HTMLInputElement | null>(null);
@@ -284,6 +274,7 @@ function connectSsh(server: ServerConfig) {
 function openAddDialog() {
   isNewServer.value = true;
   Object.assign(editForm, {
+    detectedOs: null,
     id: `server-${Date.now()}`,
     name: "",
     os: "linux",
@@ -296,39 +287,57 @@ function openAddDialog() {
     rdpPreset: "1080p",
     sftpRemoteShortcuts: [],
     sftpLocalShortcuts: [],
-    keepalive: defaultKeepalive(),
+    keepalive: { enabled: false },
   });
   dialogVisible.value = true;
 }
 
 function openEditDialog(server: ServerConfig) {
   isNewServer.value = false;
-  Object.assign(editForm, JSON.parse(JSON.stringify(server)));
+  Object.assign(editForm, { detectedOs: null, group: null, jumpServerId: null, rdpPreset: "1080p" }, JSON.parse(JSON.stringify(server)));
   if (editForm.group === undefined) editForm.group = null;
   if (!editForm.rdpPreset) editForm.rdpPreset = "1080p";
-  if (!editForm.sftpRemoteShortcuts) editForm.sftpRemoteShortcuts = [];
-  if (!editForm.sftpLocalShortcuts) editForm.sftpLocalShortcuts = [];
-  // 旧配置没有 keepalive：用默认值补齐，避免表单绑定到 undefined
-  editForm.keepalive = { ...defaultKeepalive(), ...(editForm.keepalive ?? {}) };
+  editForm.sftpRemoteShortcuts = [...(server.sftpRemoteShortcuts ?? [])];
+  editForm.sftpLocalShortcuts = [...(server.sftpLocalShortcuts ?? [])];
+  // 旧配置可能没有保活选项；仅继承当前服务器的开关，避免串用上一次的值。
+  editForm.keepalive = { enabled: server.keepalive?.enabled === true };
   dialogVisible.value = true;
 }
 
+/** 只在持久化成功后更新服务器列表，避免保存失败时界面误报保活已生效。 */
 async function saveServer() {
-  if (!config.value) return;
-  if (!editForm.name || !editForm.host) {
-    ElMessage.warning("名称与主机地址不能为空");
+  if (!config.value || saving.value) return;
+  if (!editForm.name.trim() || !editForm.host.trim() || !editForm.username.trim() || !editForm.port) {
+    ElMessage.warning("请填写名称、主机、端口和用户名");
     return;
   }
   const clone: ServerConfig = JSON.parse(JSON.stringify(editForm));
   if (!clone.group) clone.group = null;
-  if (isNewServer.value) config.value.servers.push(clone);
-  else {
-    const index = config.value.servers.findIndex((item) => item.id === clone.id);
-    if (index >= 0) config.value.servers.splice(index, 1, clone);
+  if (!clone.jumpServerId) clone.jumpServerId = null;
+  saving.value = true;
+  try {
+    const latest = await api.getConfig();
+    if (isNewServer.value) latest.servers.push(clone);
+    else {
+      const index = latest.servers.findIndex((item) => item.id === clone.id);
+      if (index < 0) throw new Error("服务器已被移除，请重新打开列表");
+      const previous = latest.servers[index];
+      clone.detectedOs = previous.host === clone.host && previous.port === clone.port && previous.os === clone.os
+        ? previous.detectedOs : null;
+      clone.sftpLocalShortcuts = previous.sftpLocalShortcuts;
+      clone.sftpRemoteShortcuts = previous.sftpRemoteShortcuts;
+      latest.servers.splice(index, 1, clone);
+    }
+    await api.saveConfig(latest);
+    config.value = latest;
+    expandedGroups.value.add(clone.group || "未分组");
+    dialogVisible.value = false;
+    ElMessage.success("已保存");
+  } catch (error) {
+    ElMessage.error(String(error));
+  } finally {
+    saving.value = false;
   }
-  await api.saveConfig(config.value);
-  dialogVisible.value = false;
-  ElMessage.success("已保存");
 }
 
 async function removeServer(server: ServerConfig) {
@@ -440,9 +449,14 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
   <div v-if="config" class="hosts-view">
     <div class="view-header">
       <h2>服务器</h2>
+      <el-input v-model="serverSearch" class="host-filter" :prefix-icon="Search" clearable
+        aria-label="筛选服务器" placeholder="搜索名称、地址、用户或分组" @keydown.esc="serverSearch = ''" />
       <el-button type="primary" @click="openAddDialog">添加服务器</el-button>
     </div>
 
+    <el-empty v-if="!groupedServers.size" :description="serverSearch.trim() ? '没有匹配的服务器' : '尚未添加服务器'" :image-size="72">
+      <el-button v-if="serverSearch.trim()" @click="serverSearch = ''">清除筛选</el-button>
+    </el-empty>
     <template v-for="[groupName, servers] in groupedServers" :key="groupName">
     <div
       v-if="isDropHint(groupName, undefined, 'before')"
@@ -480,6 +494,7 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
         />
         <span class="group-count">{{ servers.length }}</span>
         <span
+          v-if="!serverSearch.trim()"
           class="drag-grip"
           title="拖动分组排序"
           @click.stop
@@ -499,9 +514,7 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
           :data-group-name="groupName"
           :data-server-id="server.id"
           :class="{ 'is-dragging': draggingServerId === server.id }"
-          @mouseenter="hoveredServerId = server.id"
-          @mouseleave="hoveredServerId = ''"
-          @dblclick="connectSsh(server)"
+          @dblclick.self="connectSsh(server)"
         >
           <button type="button" class="host-main" :disabled="isConnectingSsh(server.id)" @click="connectSsh(server)">
             <div class="host-icon" :class="iconTone(server)">
@@ -510,16 +523,19 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
             <div class="host-text">
               <div class="host-name-line">
                 <div class="host-name">{{ server.name }}</div>
+                <span v-if="server.keepalive?.enabled" class="host-keepalive" title="已开启 SSH 保活">
+                  <el-icon><Connection /></el-icon>保活
+                </span>
                 <el-tag v-if="isConnectingSsh(server.id)" size="small" type="warning" effect="plain">连接中</el-tag>
-                <el-tag v-if="isSshInUse(server.id)" size="small" type="success" effect="plain">SSH</el-tag>
+                <el-tag v-if="isSshInUse(server.id)" size="small" type="primary" effect="plain">SSH</el-tag>
                 <el-tag v-if="isRdpInUse(server.id)" size="small" type="primary" effect="plain">远程桌面</el-tag>
               </div>
               <div class="host-sub">{{ serverSubtitle(server) }}</div>
             </div>
           </button>
-          <div class="host-actions" :class="{ show: hoveredServerId === server.id }">
+          <div class="host-actions">
             <el-button
-              type="success"
+              type="primary"
               :loading="isConnectingSsh(server.id)"
               :disabled="isConnectingSsh(server.id)"
               @click.stop="connectSsh(server)"
@@ -528,8 +544,6 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
             </el-button>
             <el-button
               v-if="isWindowsServer(server)"
-              type="primary"
-              plain
               :loading="rdpLoadingId === server.id"
               :disabled="Boolean(rdpLoadingId)"
               @click.stop="openRemoteDesktop(server)"
@@ -540,6 +554,7 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
             <el-button type="danger" plain @click.stop="removeServer(server)">删除</el-button>
           </div>
           <span
+            v-if="!serverSearch.trim()"
             class="drag-grip"
             title="拖动服务器排序"
             @click.stop
@@ -569,9 +584,12 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
     <el-dialog
       v-model="dialogVisible"
       :title="isNewServer ? '添加服务器' : '编辑服务器'"
-      width="560px"
+      width="min(600px, 94vw)"
+      top="4vh"
+      class="server-dialog"
+      :close-on-click-modal="false"
     >
-      <el-form label-width="90px">
+      <el-form label-position="top" class="server-form" @submit.prevent="saveServer">
         <el-form-item label="名称">
           <el-input v-model="editForm.name" placeholder="如 Windows-A(172.16.48.5)" />
         </el-form-item>
@@ -593,7 +611,7 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
             />
           </el-select>
         </el-form-item>
-        <el-form-item label="系统">
+        <el-form-item label="系统" :class="{ wide: editForm.os !== 'windows' }">
           <el-radio-group v-model="editForm.os">
             <el-radio value="linux">Linux</el-radio>
             <el-radio value="windows">Windows</el-radio>
@@ -608,7 +626,6 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
               :value="preset.value"
             />
           </el-select>
-          <div class="form-hint">连接时直接使用此分辨率，不再每次询问</div>
         </el-form-item>
         <el-form-item label="主机">
           <el-input v-model="editForm.host" placeholder="IP 或域名" />
@@ -619,15 +636,12 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
             :min="1"
             :max="65535"
             controls-position="right"
-            style="width: 160px"
+            style="width: 100%"
           />
-          <div v-if="editForm.os === 'windows'" class="form-hint">
-            SSH 默认 22（不是 RDP 3389）；测试连接走 SSH，需已开启 OpenSSH Server
-          </div>
-          <div v-else class="form-hint">SSH 默认端口 22</div>
+          <div v-if="editForm.port === 3389" class="form-hint">3389 通常用于远程桌面，请确认 SSH 端口。</div>
         </el-form-item>
         <el-form-item label="用户名">
-          <el-input v-model="editForm.username" style="width: 200px" />
+          <el-input v-model="editForm.username" />
         </el-form-item>
         <el-form-item label="认证方式">
           <el-radio-group v-model="editForm.auth.method">
@@ -654,7 +668,7 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
             />
           </el-form-item>
         </template>
-        <el-form-item label="跳板机">
+        <el-form-item label="跳板机" :class="{ wide: editForm.auth.method === 'key' }">
           <el-select
             v-model="editForm.jumpServerId"
             clearable
@@ -669,87 +683,18 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
             />
           </el-select>
         </el-form-item>
-        <el-divider content-position="left">SSH 保活</el-divider>
-        <el-form-item label="保活开关">
-          <el-switch v-model="editForm.keepalive!.enabled" />
-          <div class="form-hint">
-            默认关闭。开启后可降低长时间空闲被服务器/网关断开连接的概率（保存后重新连接生效）
+        <div class="keepalive-row wide">
+          <div>
+            <label for="ssh-keepalive">SSH 保活</label>
+            <div id="keepalive-help" class="form-hint">空闲时保持在线，意外断线后在原标签自动重连。关闭标签即停止。</div>
           </div>
-        </el-form-item>
-        <template v-if="editForm.keepalive!.enabled">
-          <el-form-item label="协议心跳">
-            <el-switch v-model="editForm.keepalive!.sshProtocol" />
-            <span class="form-hint">发送 keepalive@openssh.com 心跳</span>
-          </el-form-item>
-          <template v-if="editForm.keepalive!.sshProtocol">
-            <el-form-item label="心跳间隔">
-              <el-input-number
-                v-model="editForm.keepalive!.sshIntervalSeconds"
-                :min="1"
-                :max="3600"
-                :precision="0"
-                controls-position="right"
-                style="width: 160px"
-              />
-              <span class="form-hint">秒</span>
-            </el-form-item>
-            <el-form-item label="断线判定">
-              <el-input-number
-                v-model="editForm.keepalive!.sshMaxMisses"
-                :min="1"
-                :max="30"
-                :precision="0"
-                controls-position="right"
-                style="width: 160px"
-              />
-              <span class="form-hint">连续多少次无响应判定断线</span>
-            </el-form-item>
-          </template>
-          <el-form-item label="TCP 保活">
-            <el-switch v-model="editForm.keepalive!.tcpEnabled" />
-            <span class="form-hint">启用系统级 SO_KEEPALIVE 探测链路</span>
-          </el-form-item>
-          <el-form-item v-if="editForm.keepalive!.tcpEnabled" label="TCP 空闲">
-            <el-input-number
-              v-model="editForm.keepalive!.tcpIdleSeconds"
-              :min="1"
-              :max="3600"
-              :precision="0"
-              controls-position="right"
-              style="width: 160px"
-            />
-            <span class="form-hint">秒无数据后开始探测</span>
-          </el-form-item>
-          <el-form-item label="活跃命令">
-            <el-switch v-model="editForm.keepalive!.commandEnabled" />
-            <span class="form-hint">空闲时定时发送命令保持会话活跃</span>
-          </el-form-item>
-          <template v-if="editForm.keepalive!.commandEnabled">
-            <el-form-item label="命令间隔">
-              <el-input-number
-                v-model="editForm.keepalive!.commandIntervalSeconds"
-                :min="1"
-                :max="3600"
-                :precision="0"
-                controls-position="right"
-                style="width: 160px"
-              />
-              <span class="form-hint">秒</span>
-            </el-form-item>
-            <el-form-item label="命令内容">
-              <el-input
-                v-model="editForm.keepalive!.command"
-                placeholder="如 echo keepalive"
-              />
-              <div class="form-hint">发送时自动补回车；建议使用无副作用的命令</div>
-            </el-form-item>
-          </template>
-        </template>
+          <el-switch id="ssh-keepalive" v-model="editForm.keepalive.enabled" aria-label="SSH 保活" aria-describedby="keepalive-help" />
+        </div>
       </el-form>
       <template #footer>
-        <el-button :loading="dialogTesting" :disabled="dialogTesting" @click="testDraftConnection">测试连接</el-button>
+        <el-button class="test-connection" :loading="dialogTesting" :disabled="saving" @click="testDraftConnection">测试连接</el-button>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="saveServer">保存</el-button>
+        <el-button type="primary" :loading="saving" @click="saveServer">保存</el-button>
       </template>
     </el-dialog>
   </div>
@@ -768,6 +713,66 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
 }
 .view-header h2 {
   margin: 0;
+}
+.host-filter {
+  width: min(320px, 40%);
+  margin: 0 12px 0 auto;
+}
+.host-keepalive {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--app-accent);
+}
+.server-form {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  column-gap: 20px;
+  row-gap: 14px;
+}
+.server-form :deep(.el-form-item) {
+  min-width: 0;
+  margin-bottom: 0;
+}
+.server-form :deep(.el-form-item__label) {
+  margin-bottom: 5px;
+  color: var(--app-text);
+  line-height: 20px;
+}
+.server-form .wide {
+  grid-column: 1 / -1;
+}
+.keepalive-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--app-border);
+  color: var(--app-text);
+}
+.keepalive-row label {
+  font-weight: 600;
+  cursor: pointer;
+}
+.hosts-view :deep(.server-dialog) {
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  max-height: 92vh;
+}
+.hosts-view :deep(.server-dialog .el-dialog__body) {
+  overflow-y: auto;
+}
+.hosts-view :deep(.server-dialog .el-dialog__footer) {
+  display: flex;
+  align-items: center;
+  padding: 12px 20px;
+}
+.test-connection {
+  margin-right: auto;
 }
 .server-group {
   margin-bottom: 14px;
@@ -795,7 +800,7 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
   border: none;
   border-bottom: none;
   background: var(--app-panel, #151a22);
-  color: var(--el-text-color-secondary);
+  color: var(--app-muted);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
@@ -814,7 +819,7 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
   transform: rotate(90deg);
 }
 .group-folder {
-  color: #6aa8ff;
+  color: var(--app-accent);
 }
 .group-name {
   flex: 0 1 auto;
@@ -826,7 +831,7 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
 }
 .group-count {
   font-size: 12px;
-  color: var(--el-text-color-placeholder);
+  color: var(--app-muted);
   font-weight: 500;
   flex-shrink: 0;
   padding-right: 2px;
@@ -845,6 +850,7 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
   justify-content: flex-start;
   gap: 12px;
   min-height: 64px;
+  box-sizing: border-box;
   padding: 8px 12px;
   border: 1px solid var(--app-border, #2a3344);
   border-radius: var(--app-radius, 8px);
@@ -865,7 +871,7 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
   cursor: pointer;
   padding: 0;
   text-align: left;
-  flex: 0 1 auto;
+  flex: 1;
   min-width: 0;
 }
 .host-icon {
@@ -916,7 +922,7 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
 }
 .host-sub {
   font-size: 12px;
-  color: var(--el-text-color-secondary);
+  color: var(--app-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -927,27 +933,20 @@ function isDropHint(groupName: string, serverId: string | undefined, place: stri
   justify-content: flex-end;
   gap: 8px;
   flex-shrink: 0;
-  min-width: 360px;
+  min-width: 0;
   height: 40px;
   margin-left: auto;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.12s;
 }
 .host-actions :deep(.el-button) {
-  height: 34px;
-  padding: 8px 14px;
+  height: 32px;
+  padding: 8px 13px;
   margin: 0;
   font-size: 14px;
-}
-.host-actions.show {
-  opacity: 1;
-  pointer-events: auto;
 }
 .form-hint {
   margin-top: 6px;
   font-size: 12px;
-  color: var(--el-text-color-secondary);
-  line-height: 1.4;
+  color: var(--app-muted);
+  line-height: 1.5;
 }
 </style>

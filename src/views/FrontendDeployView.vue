@@ -8,6 +8,7 @@ import { frontendDeployTask } from "../composables/useTask";
 import TaskLogPanel from "../components/TaskLogPanel.vue";
 import type {
   AppConfig,
+  BackupMode,
   DeployMode,
   FrontendReleaseRecord,
   FrontendTarget,
@@ -25,6 +26,8 @@ const dialogVisible = ref(false);
 const isNewTarget = ref(false);
 const deployMode = ref<DeployMode>("full");
 const backupSibling = ref(true);
+// 控制前端部署前备份范围，默认保持完整备份。
+const backupMode = ref<BackupMode>("full");
 const releases = ref<FrontendReleaseRecord[]>([]);
 
 const modeDescriptions: Record<DeployMode, string> = {
@@ -255,13 +258,22 @@ async function deploySelected() {
         : "从中转替换";
   const backupText =
     deployMode.value !== "stage" && backupSibling.value
-      ? "\n发布前备份：开启（可从发布历史回滚）"
+      ? backupMode.value === "overwritten"
+        ? "\n仅备份要覆盖的文件，回滚时会保留本次新增文件。"
+        : "\n完整备份（可从发布历史回滚）"
       : deployMode.value !== "stage"
         ? "\n发布前备份：关闭（本次无法回滚）"
         : "";
+  const overwrittenCleanupWarning =
+    deployMode.value !== "stage" &&
+    backupSibling.value &&
+    backupMode.value === "overwritten" &&
+    targets.some((target) => target.deleteExtraneous)
+      ? "\n注意：回滚仅恢复已备份文件，因清理多余文件而删除的文件无法恢复。"
+      : "";
   const isProd = selectedGroup.value.includes("正式");
   await ElMessageBox.confirm(
-    `环境：${selectedGroup.value}\n方式：${modeLabel}${backupText}\n项目：${names}\n\n确认执行？`,
+    `环境：${selectedGroup.value}\n方式：${modeLabel}${backupText}${overwrittenCleanupWarning}\n项目：${names}\n\n确认执行？`,
     isProd ? "正式环境确认" : "部署确认",
     {
       type: isProd ? "error" : "warning",
@@ -274,6 +286,7 @@ async function deploySelected() {
       {
         mode: deployMode.value,
         backupSibling: deployMode.value !== "stage" && backupSibling.value,
+        backupMode: backupMode.value,
       }
     );
     activeTab.value = "deploy";
@@ -378,8 +391,12 @@ function canRollback(record: FrontendReleaseRecord): boolean {
 async function startRollback(record: FrontendReleaseRecord) {
   if (task.running.value) return;
   const isProd = record.groupName.includes("正式");
+  const backupWarning =
+    record.backupMode === "overwritten"
+      ? "\n回滚只恢复已备份文件，本次发布新增的文件会保留。因清理多余文件而删除的文件无法恢复。"
+      : "";
   await ElMessageBox.confirm(
-    `将把「${record.targetNames.join("、")}」恢复到本次发布前的备份。\n环境：${record.groupName}\n\n确认回滚？`,
+    `将把「${record.targetNames.join("、")}」恢复到本次发布前的备份。\n环境：${record.groupName}${backupWarning}\n\n确认回滚？`,
     isProd ? "正式环境回滚确认" : "回滚确认",
     {
       type: isProd ? "error" : "warning",
@@ -454,6 +471,14 @@ async function startRollback(record: FrontendReleaseRecord) {
           <el-checkbox v-if="deployMode !== 'stage'" v-model="backupSibling">
             替换前备份（用于回滚）
           </el-checkbox>
+          <el-radio-group
+            v-if="deployMode !== 'stage' && backupSibling"
+            v-model="backupMode"
+            aria-label="备份范围"
+          >
+            <el-radio value="full">完整备份</el-radio>
+            <el-radio value="overwritten">仅备份要覆盖的文件</el-radio>
+          </el-radio-group>
           <el-button type="primary" :disabled="task.running.value" @click="deploySelected">
             {{
               deployMode === "stage"
